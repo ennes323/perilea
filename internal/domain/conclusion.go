@@ -1,0 +1,40 @@
+package domain
+
+import "time"
+
+const EventTypeConclusionRecorded = "conclusion_recorded"
+
+// ConclusionRecord is an immutable ledger event payload recording one research judgment.
+type ConclusionRecord struct {
+	ID                       string                   `json:"id,omitempty"`
+	EventSeq                 int64                    `json:"event_seq,omitempty"`
+	ClientRequestID          string                   `json:"client_request_id,omitempty"`
+	ExperimentID             string                   `json:"experiment_id"`
+	ExperimentName           string                   `json:"experiment_name"`
+	VariantID                string                   `json:"variant_id,omitempty"`
+	VariantName              string                   `json:"variant_name,omitempty"`
+	Note                     string                   `json:"note,omitempty"`
+	Conclusion               string                   `json:"conclusion,omitempty"`
+	Decision                 string                   `json:"decision,omitempty"`
+	Rationale                string                   `json:"rationale,omitempty"`
+	Limitations              []string                 `json:"limitations,omitempty"`
+	NextQuestions            []string                 `json:"next_questions,omitempty"`
+	EvidenceStatus           EvidenceStatus           `json:"evidence_status"`
+	EvidenceID               string                   `json:"evidence_id,omitempty"`
+	Evidence                 *CompareEvidence         `json:"evidence,omitempty"`
+	Interpretation           *CompareInterpretation   `json:"interpretation,omitempty"`
+	PlanID                   string                   `json:"plan_id,omitempty"`
+	SupersedesJudgmentID     string                   `json:"supersedes_judgment_id,omitempty"`
+	Transition               JudgmentTransition       `json:"transition,omitempty"`
+	TransitionReason         string                   `json:"transition_reason,omitempty"`
+	DesignVerificationStatus DesignVerificationStatus `json:"design_verification_status,omitempty"`
+	RecordedAt               time.Time                `json:"recorded_at,omitzero"`
+	// PinnedArtifacts are the artifacts that this judgment pinned.
+	PinnedArtifacts []PinnedArtifact `json:"pinned_artifacts,omitempty"`
+}
+
+// PinnedArtifact is an artifact that a judgment pinned, with its content hash.
+type PinnedArtifact struct {
+	ArtifactRef
+	SHA256 string `json:"sha256"`
+}
