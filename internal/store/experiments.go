@@ -16,9 +16,30 @@ const experimentColumns = `experiments.id, experiments.name,
 	NULLIF((SELECT n.name FROM experiment_names n WHERE n.experiment_id = experiments.id AND n.is_current = 1), experiments.name),
 	note, conclusion, repo_path, config_json, created_at, archived_at`
 
+// Experiment names and IDs share the lookup namespace.
+func checkExperimentIDName(ctx context.Context, tx *Tx, id, name string) error {
+	var owner string
+	err := tx.QueryRowContext(ctx, "SELECT id FROM experiments WHERE id = ?", name).Scan(&owner)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if owner != id {
+		return fmt.Errorf("%w: experiment name %q is the ID of another experiment", domain.ErrConflict, name)
+	}
+	return nil
+}
+
 func (s *Store) UpsertExperiment(ctx context.Context, exp domain.Experiment) (domain.Experiment, error) {
 	if exp.Name == "" || exp.RepoPath == "" {
 		return domain.Experiment{}, fmt.Errorf("%w: experiment name and repository path are required", domain.ErrInvalidArgument)
+	}
+	for _, dataset := range exp.Config.Datasets {
+		if err := validateLedgerPath("dataset", dataset.Name); err != nil {
+			return domain.Experiment{}, err
+		}
 	}
 	config, err := json.Marshal(exp.Config)
 	if err != nil {
@@ -27,8 +48,13 @@ func (s *Store) UpsertExperiment(ctx context.Context, exp domain.Experiment) (do
 	var saved domain.Experiment
 	err = s.WriteTx(ctx, func(tx *Tx) error {
 		existing, err := getExperimentByName(ctx, tx, exp.Name)
-		switch {
-		case err == nil:
+		if err != nil && !errors.Is(err, domain.ErrNotFound) {
+			return err
+		}
+		if err := checkExperimentIDName(ctx, tx, existing.ID, exp.Name); err != nil {
+			return err
+		}
+		if err == nil {
 			if err := writableName("experiment", exp.Name, existing.DisplayName(), existing.ArchivedAt); err != nil {
 				return err
 			}
@@ -40,8 +66,6 @@ func (s *Store) UpsertExperiment(ctx context.Context, exp domain.Experiment) (do
 					conclusion = CASE WHEN ? != '' THEN ? ELSE conclusion END
 				WHERE id = ? RETURNING `+experimentColumns,
 				exp.RepoPath, string(config), exp.Note, exp.Note, exp.Conclusion, exp.Conclusion, existing.ID))
-			return err
-		case !errors.Is(err, domain.ErrNotFound):
 			return err
 		}
 		if err := validateNewName("experiment", exp.Name); err != nil {
@@ -74,6 +98,13 @@ func (s *Store) GetExperimentByID(ctx context.Context, id string) (domain.Experi
 	return getExperimentByID(ctx, s.reader, id)
 }
 
+// GetExperimentsByIDs returns existing experiments once per ID, including archived ones.
+func (s *Store) GetExperimentsByIDs(ctx context.Context, ids []string) (map[string]domain.Experiment, error) {
+	return getByIDs(ctx, s.reader, scanExperiment, func(exp domain.Experiment) string { return exp.ID }, experimentsByIDsSQL, ids)
+}
+
+const experimentsByIDsSQL = "SELECT " + experimentColumns + " FROM experiments WHERE id IN (SELECT value FROM json_each(?))"
+
 // GetExperimentByID reads inside the transaction.
 func (tx *Tx) GetExperimentByID(ctx context.Context, id string) (domain.Experiment, error) {
 	return getExperimentByID(ctx, tx, id)
@@ -100,23 +131,12 @@ func getExperimentByName(ctx context.Context, q sqlQuerier, name string) (domain
 }
 
 func (s *Store) ListExperiments(ctx context.Context, includeArchived bool) ([]domain.Experiment, error) {
-	return queryList(ctx, s.reader, scanExperiment,
-		"SELECT "+experimentColumns+" FROM experiments WHERE (? OR archived_at IS NULL) ORDER BY experiments.name", includeArchived)
+	return s.ListExperimentsLimited(ctx, includeArchived, -1)
 }
 
-func (s *Store) UpdateExperimentNotes(ctx context.Context, id string, note, conclusion *string) (domain.Experiment, error) {
-	var saved domain.Experiment
-	err := s.WriteTx(ctx, func(tx *Tx) error {
-		var err error
-		saved, err = scanExperiment(tx.QueryRowContext(ctx, `
-			UPDATE experiments SET note = COALESCE(?, note), conclusion = COALESCE(?, conclusion)
-			WHERE id = ? RETURNING `+experimentColumns, note, conclusion, id))
-		return mapLookupError(err, "experiment", id)
-	})
-	if err != nil {
-		return domain.Experiment{}, err
-	}
-	return saved, nil
+func (s *Store) ListExperimentsLimited(ctx context.Context, includeArchived bool, limit int) ([]domain.Experiment, error) {
+	return queryList(ctx, s.reader, scanExperiment,
+		"SELECT "+experimentColumns+" FROM experiments WHERE (? OR archived_at IS NULL) ORDER BY experiments.name LIMIT ?", includeArchived, limit)
 }
 
 func scanExperiment(row rowScanner) (domain.Experiment, error) {

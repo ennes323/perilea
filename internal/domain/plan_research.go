@@ -15,6 +15,24 @@ func (c MetricComparator) Valid() bool {
 		c == MetricComparatorLT || c == MetricComparatorLTE || c == MetricComparatorEQ
 }
 
+type MetricDirection string
+
+const (
+	MetricDirectionHigherIsBetter MetricDirection = "higher_is_better"
+	MetricDirectionLowerIsBetter  MetricDirection = "lower_is_better"
+)
+
+// Direction returns the polarity implied by an ordered threshold.
+func (c MetricComparator) Direction() MetricDirection {
+	switch c {
+	case MetricComparatorGT, MetricComparatorGTE:
+		return MetricDirectionHigherIsBetter
+	case MetricComparatorLT, MetricComparatorLTE:
+		return MetricDirectionLowerIsBetter
+	}
+	return ""
+}
+
 // PlanAcceptanceCriterion states a threshold condition for one metric (raw mean or baseline delta).
 type PlanAcceptanceCriterion struct {
 	Metric          string           `json:"metric"`
@@ -36,6 +54,7 @@ type PlanResearchSpec struct {
 	PrimaryMetric         string                      `json:"primary_metric,omitempty"`
 	RequiredMetrics       []string                    `json:"required_metrics,omitempty"`
 	SideEffectMetrics     []string                    `json:"side_effect_metrics,omitempty"`
+	MetricDirections      map[string]MetricDirection  `json:"metric_directions,omitempty"`
 	PrimaryStep           string                      `json:"primary_step,omitempty"`
 	AcceptanceCriteria    []PlanAcceptanceCriterion   `json:"acceptance_criteria,omitempty"`
 	FollowsJudgmentID     string                      `json:"follows_judgment_id,omitempty"`

@@ -21,14 +21,6 @@ const selectReusableRunByID = `SELECT ` + runColumns + ` FROM runs
 	WHERE id = ? AND idempotency_key = ? AND superseded_by IS NULL AND scope != 'scratch'
 	  AND status IN ('queued', 'assigned', 'preparing', 'running', 'succeeded')`
 
-func (s *Store) FindReusableRunByIdempotencyKey(ctx context.Context, key string) (domain.Run, bool, error) {
-	run, err := scanRun(s.reader.QueryRowContext(ctx, selectReusableRun, key))
-	if errors.Is(err, sql.ErrNoRows) {
-		return domain.Run{}, false, nil
-	}
-	return run, err == nil, err
-}
-
 func (s *Store) ListReusableRunsByIdempotencyKey(ctx context.Context, key string) ([]domain.Run, error) {
 	return queryList(ctx, s.reader, scanRun, selectReusableRuns, key)
 }
@@ -53,6 +45,9 @@ func (s *Store) BindSlotRun(ctx context.Context, params BindSlotRunParams) (doma
 			run, err = scanRun(tx.QueryRowContext(ctx, "SELECT "+runColumns+" FROM runs WHERE id = ?", slot.CurrentRunID))
 			reused = slot.Reused
 			return mapLookupError(err, "run", slot.CurrentRunID)
+		}
+		if err := tx.checkSlotInputs(ctx, slot.ID, params.Run.ExperimentID); err != nil {
+			return err
 		}
 		if params.ReuseCompleted && params.Run.Scope != domain.RunScopeScratch {
 			if params.ReuseRunID != "" {
@@ -106,7 +101,16 @@ func (s *Store) ListRunDeps(ctx context.Context, runID string) ([]domain.RunDep,
 // ListRunDepsByRunIDs groups dependencies by run ID, each group in ListRunDeps order.
 // A run with no dependency has no entry.
 func (s *Store) ListRunDepsByRunIDs(ctx context.Context, runIDs []string) (map[string][]domain.RunDep, error) {
-	deps, err := listByKeys(ctx, s.reader, scanRunDep, runDepsByRunIDsSQL, runIDs)
+	return listRunDepsByRunIDs(ctx, s.reader, runIDs)
+}
+
+// ListRunDepsByRunIDs reads the same ordered groups inside the transaction.
+func (tx *Tx) ListRunDepsByRunIDs(ctx context.Context, runIDs []string) (map[string][]domain.RunDep, error) {
+	return listRunDepsByRunIDs(ctx, tx, runIDs)
+}
+
+func listRunDepsByRunIDs(ctx context.Context, q rowsQuerier, runIDs []string) (map[string][]domain.RunDep, error) {
+	deps, err := listByKeys(ctx, q, scanRunDep, runDepsByRunIDsSQL, runIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -145,13 +149,6 @@ type CommitRetryResult struct {
 	Event domain.Event // Zero when no event was inserted.
 }
 
-type CreateRetryRunParams = CommitRetryParams
-
-func (s *Store) CreateRetryRun(ctx context.Context, params CreateRetryRunParams) (domain.Run, error) {
-	result, err := s.CommitRetry(ctx, params)
-	return result.Run, err
-}
-
 // CommitRetry publishes the attempt, slot changes, plan reactivation and event together.
 func (s *Store) CommitRetry(ctx context.Context, params CommitRetryParams) (CommitRetryResult, error) {
 	var result CommitRetryResult
@@ -177,6 +174,9 @@ func (s *Store) CommitRetry(ctx context.Context, params CommitRetryParams) (Comm
 		}
 		if !old.Status.IsTerminal() || old.SupersededBy != params.RetryRunID {
 			return fmt.Errorf("%w: run %s is %s with replacement %q", domain.ErrConflict, old.ID, old.Status, old.SupersededBy)
+		}
+		if err := tx.checkSlotInputs(ctx, params.SlotID, old.ExperimentID); err != nil {
+			return err
 		}
 		if params.SlotExpectedRunID != old.ID {
 			if err := checkRetryChain(ctx, tx, params.SlotExpectedRunID, old.ID); err != nil {

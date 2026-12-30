@@ -5,9 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"math"
-	"math/big"
 	"strconv"
+	"strings"
 )
 
 // UnmarshalJSONNumbers decodes exactly one JSON value into v like json.Unmarshal,
@@ -76,32 +75,55 @@ func canonicalNumber(n json.Number) json.Number {
 	if n == "0" || (len(digits) > 0 && len(digits) <= 15 && digits[0] != '0' && decimalDigits(digits)) {
 		return n
 	}
-	f, err := strconv.ParseFloat(string(n), 64)
-	if err != nil || math.IsInf(f, 0) || math.IsNaN(f) || len(n) > 64 {
+	// Move the decimal point without converting the significand to float64.
+	// Keep encoding/json's fixed-point window and bound expansion even for
+	// exponents outside the floating-point range.
+	var exponent int64
+	if i := strings.IndexAny(digits, "eE"); i >= 0 {
+		e, err := strconv.ParseInt(digits[i+1:], 10, 32)
+		if err != nil {
+			return n
+		}
+		exponent = e
+		digits = digits[:i]
+	}
+	whole, frac, _ := strings.Cut(digits, ".")
+	digits = whole + frac
+	if len(digits) == 0 || !decimalDigits(digits) {
 		return n
 	}
-	// Match encoding/json's exponent thresholds and remove the padded zero in e-09.
-	format := byte('f')
-	if abs := math.Abs(f); abs != 0 && (abs < 1e-6 || abs >= 1e21) {
-		format = 'e'
+	significant := strings.TrimLeft(digits, "0")
+	if significant == "" {
+		return "0"
 	}
-	var buf [32]byte
-	canonical := strconv.AppendFloat(buf[:0], f, format, -1, 64)
-	if i := len(canonical) - 4; format == 'e' && i >= 0 && string(canonical[i:i+3]) == "e-0" {
-		canonical[i+2] = canonical[i+3]
-		canonical = canonical[:i+3]
-	}
-	if string(canonical) == string(n) {
+	power := int(exponent) + len(significant) - len(frac) - 1
+	// Preserve out-of-range literals.
+	if power > 308 || power < -324 {
 		return n
 	}
-	exact, ok := new(big.Rat).SetString(string(n))
-	if !ok {
-		return n
+	significant = strings.TrimRight(significant, "0")
+	sign := ""
+	if n[0] == '-' {
+		sign = "-"
 	}
-	if rounded, ok := new(big.Rat).SetString(string(canonical)); ok && exact.Cmp(rounded) == 0 {
-		return json.Number(canonical)
+	switch {
+	case power < -6 || power >= 21:
+		mantissa := significant[:1]
+		if len(significant) > 1 {
+			mantissa += "." + significant[1:]
+		}
+		e := strconv.Itoa(power)
+		if power >= 0 {
+			e = "+" + e
+		}
+		return json.Number(sign + mantissa + "e" + e)
+	case power < 0:
+		return json.Number(sign + "0." + strings.Repeat("0", -power-1) + significant)
+	case power+1 >= len(significant):
+		return json.Number(sign + significant + strings.Repeat("0", power+1-len(significant)))
+	default:
+		return json.Number(sign + significant[:power+1] + "." + significant[power+1:])
 	}
-	return n
 }
 
 func decimalDigits(s string) bool {

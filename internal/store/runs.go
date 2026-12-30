@@ -136,35 +136,29 @@ func insertRun(ctx context.Context, tx *Tx, run domain.Run) (domain.Run, error) 
 
 const nextSeqNumSQL = "SELECT COALESCE(MAX(seq_num), 0) + 1 FROM runs WHERE seq_scope_id = ?"
 
+// Only public detail and list reads need the source commit. Scratch DAGs
+// inherit it from the immutable plan, never a mutable variant or sidecar.
+const runDetailColumns = runColumns + `, CASE
+ WHEN scope!='scratch' OR created_by_plan_id IS NULL THEN ''
+ WHEN base_variant_id IS NULL THEN snapshot_commit
+ ELSE COALESCE((SELECT json_extract(spec_json,'$.hub_variants."' || base_variant_id || '".SourceCommit')
+ FROM plans WHERE id=created_by_plan_id),'') END`
+
 func (s *Store) GetRunByID(ctx context.Context, id string) (domain.Run, error) {
-	run, err := scanRun(s.reader.QueryRowContext(ctx, "SELECT "+runColumns+" FROM runs WHERE id = ?", id))
-	return run, mapLookupError(err, "run", id)
+	return readLedger(ctx, s, func(tx *sql.Tx, _ bool) (domain.Run, error) {
+		run, err := scanRunDetail(tx.QueryRowContext(ctx, "SELECT "+runDetailColumns+" FROM runs WHERE id = ?", id))
+		return run, mapLookupError(err, "run", id)
+	})
 }
 
-// ListTerminalRunIDs returns only IDs whose ledger state cannot change again.
-func (s *Store) ListTerminalRunIDs(ctx context.Context, ids []string) ([]string, error) {
-	return listTerminalRunIDs(ctx, s.reader, ids)
-}
-
-// ListTerminalRunIDs reads inside the transaction.
-func (tx *Tx) ListTerminalRunIDs(ctx context.Context, ids []string) ([]string, error) {
-	return listTerminalRunIDs(ctx, tx, ids)
-}
-
-func listTerminalRunIDs(ctx context.Context, q rowsQuerier, ids []string) ([]string, error) {
-	return listByKeys(ctx, q, func(row rowScanner) (string, error) {
-		var id string
-		err := row.Scan(&id)
-		return id, err
-	}, terminalRunIDsSQL, ids)
-}
-
-const terminalRunIDsSQL = `SELECT id FROM runs WHERE id IN (SELECT value FROM json_each(?))
+const terminalRunIDsSQL = `SELECT id FROM runs r WHERE id IN (SELECT value FROM json_each(?))
  AND status IN ('succeeded','failed','cancelled','lost','blocked')`
 
 // GetRunsByIDs returns the runs that exist, keyed by ID. An absent ID has no entry.
 func (s *Store) GetRunsByIDs(ctx context.Context, ids []string) (map[string]domain.Run, error) {
-	return getRunsByIDs(ctx, s.reader, ids)
+	return readLedger(ctx, s, func(tx *sql.Tx, _ bool) (map[string]domain.Run, error) {
+		return getRunsByIDs(ctx, tx, ids)
+	})
 }
 
 // GetRunsByIDs reads inside the transaction.
@@ -173,10 +167,10 @@ func (tx *Tx) GetRunsByIDs(ctx context.Context, ids []string) (map[string]domain
 }
 
 func getRunsByIDs(ctx context.Context, q rowsQuerier, ids []string) (map[string]domain.Run, error) {
-	return getByIDs(ctx, q, scanRun, func(run domain.Run) string { return run.ID }, runsByIDsSQL, ids)
+	return getByIDs(ctx, q, scanRunDetail, func(run domain.Run) string { return run.ID }, runsByIDsSQL, ids)
 }
 
-const runsByIDsSQL = "SELECT " + runColumns + " FROM runs WHERE id IN (SELECT value FROM json_each(?))"
+const runsByIDsSQL = "SELECT " + runDetailColumns + " FROM runs WHERE id IN (SELECT value FROM json_each(?))"
 
 func (s *Store) ListRunsByStatus(ctx context.Context, statuses ...domain.RunStatus) ([]domain.Run, error) {
 	query, args := runsByStatusQuery(statuses)
@@ -201,13 +195,8 @@ func runsByStatusQuery(statuses []domain.RunStatus) (string, []any) {
 	return query + " ORDER BY priority DESC, created_at ASC, rowid ASC", args
 }
 
-func (s *Store) ListRunsByExperiment(ctx context.Context, experimentID string, includeScratch bool) ([]domain.Run, error) {
-	return queryList(ctx, s.reader, scanRun, `
-		SELECT `+runColumns+` FROM runs WHERE experiment_id = ? AND (? OR scope != 'scratch')
-		ORDER BY created_at DESC, id DESC`, experimentID, includeScratch)
-}
-
 type RunFilter struct {
+	ExcludeArchived   bool
 	ExperimentID      string
 	VariantID         string
 	PlanID            string
@@ -226,18 +215,24 @@ type RunFilter struct {
 
 func (s *Store) ListRunsFiltered(ctx context.Context, filter RunFilter) ([]domain.Run, error) {
 	query, args := runsFilteredQuery(filter)
-	return queryList(ctx, s.reader, scanRun, query, args...)
+	return readLedger(ctx, s, func(tx *sql.Tx, _ bool) ([]domain.Run, error) {
+		return queryList(ctx, tx, scanRunDetail, query, args...)
+	})
 }
 
 // ListRunsFiltered reads inside the transaction.
 func (tx *Tx) ListRunsFiltered(ctx context.Context, filter RunFilter) ([]domain.Run, error) {
 	query, args := runsFilteredQuery(filter)
-	return queryList(ctx, tx, scanRun, query, args...)
+	return queryList(ctx, tx, scanRunDetail, query, args...)
 }
 
 func runsFilteredQuery(filter RunFilter) (string, []any) {
 	var conditions []string
 	var args []any
+	if filter.ExcludeArchived {
+		conditions = append(conditions, `NOT EXISTS (SELECT 1 FROM experiments e WHERE e.id=runs.experiment_id AND e.archived_at IS NOT NULL)`,
+			`NOT EXISTS (SELECT 1 FROM variants v WHERE v.id IN (runs.variant_id,runs.base_variant_id) AND v.archived_at IS NOT NULL)`)
+	}
 	if !filter.IncludeSuperseded {
 		conditions = append(conditions, "superseded_by IS NULL")
 	}
@@ -285,7 +280,7 @@ func runsFilteredQuery(filter RunFilter) (string, []any) {
 			WHERE v.id = runs.variant_id AND v.revision = runs.variant_revision)`)
 	}
 
-	query := "SELECT " + runColumns + " FROM runs"
+	query := "SELECT " + runDetailColumns + " FROM runs"
 	if len(conditions) > 0 {
 		query += " WHERE " + strings.Join(conditions, " AND ")
 	}
@@ -348,7 +343,7 @@ func visitRunDiagnostics(ctx context.Context, q rowsQuerier, experimentIDs []str
 		var index int
 		var run domain.Run
 		var flags []byte
-		if err := rows.Scan(&index, &run.ID, &run.Status, &flags, &run.FailureReason); err != nil {
+		if err := rows.Scan(&index, &run.ID, &run.Scope, &run.Status, &flags, &run.FailureReason); err != nil {
 			return err
 		}
 		if len(flags) > 0 {
@@ -361,9 +356,44 @@ func visitRunDiagnostics(ctx context.Context, q rowsQuerier, experimentIDs []str
 	return rows.Err()
 }
 
-const runDiagnosticsSQL = `SELECT e.key,r.id,r.status,r.health_flags_json,COALESCE(r.failure_reason,'')
+const runDiagnosticsSQL = `SELECT e.key,r.id,r.scope,r.status,r.health_flags_json,COALESCE(r.failure_reason,'')
  FROM json_each(?) e CROSS JOIN runs r ON r.experiment_id=e.value
  WHERE r.superseded_by IS NULL ORDER BY e.key,r.created_at DESC,r.id DESC`
+
+// Only an unconfirmed operator loss reserves resources. Worker-confirmed
+// losses and historical rows have no marker, even after a Hub restart.
+const LostReservationEvent = "run_lost_reserved"
+const LostReleaseEvent = "run_lost_released"
+const unresolvedLostSQL = `r.status='lost' AND r.node_id IS NOT NULL AND EXISTS
+ (SELECT 1 FROM events e WHERE e.run_id=r.id AND e.type='` + LostReservationEvent + `') AND NOT EXISTS
+ (SELECT 1 FROM events e WHERE e.run_id=r.id AND e.type='` + LostReleaseEvent + `')`
+const reservedSQL = `r.status IN ('assigned','preparing','running','lost') AND
+ (r.status!='lost' OR (` + unresolvedLostSQL + `))`
+
+func (s *Store) ListNodeReservations(ctx context.Context, nodeID string) ([]domain.Run, error) {
+	return queryList(ctx, s.reader, scanRun, "SELECT "+runColumns+" FROM runs r WHERE r.node_id=? AND "+reservedSQL+" ORDER BY created_at,rowid", nodeID)
+}
+
+func (s *Store) ListLostReservations(ctx context.Context) ([]domain.Run, error) {
+	return queryList(ctx, s.reader, scanRun, "SELECT "+runColumns+" FROM runs r WHERE "+unresolvedLostSQL+" ORDER BY created_at,rowid")
+}
+
+func (s *Store) HasLostReservation(ctx context.Context, runID string) (bool, error) {
+	var held bool
+	err := s.reader.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM runs r WHERE r.id=? AND "+unresolvedLostSQL+")", runID).Scan(&held)
+	return held, err
+}
+
+const settledRunIDsSQL = terminalRunIDsSQL + " AND NOT (" + unresolvedLostSQL + ")"
+
+// ListSettledRunIDs skips only terminal records that no longer need exit reports.
+func (s *Store) ListSettledRunIDs(ctx context.Context, ids []string) ([]string, error) {
+	return listByKeys(ctx, s.reader, func(row rowScanner) (string, error) {
+		var id string
+		err := row.Scan(&id)
+		return id, err
+	}, settledRunIDsSQL, ids)
+}
 
 func (s *Store) ListActiveRunsByNode(ctx context.Context, nodeID string) ([]domain.Run, error) {
 	return queryList(ctx, s.reader, scanRun, activeRunsByNodeSQL, nodeID)
@@ -372,12 +402,6 @@ func (s *Store) ListActiveRunsByNode(ctx context.Context, nodeID string) ([]doma
 const activeRunsByNodeSQL = "SELECT " + runColumns + ` FROM runs
 	WHERE node_id = ? AND status IN ('assigned', 'preparing', 'running')
 	ORDER BY created_at ASC, rowid ASC`
-
-// AssignRun assigns a queued run to nodeID with exclusive use of gpuIDs.
-func (s *Store) AssignRun(ctx context.Context, runID, nodeID string, gpuIDs []string) (domain.Run, error) {
-	run, _, err := s.AssignRunWithMemory(ctx, runID, nodeID, gpuIDs, 0, nil, "")
-	return run, err
-}
 
 // AssignRunWithMemory atomically assigns a queued run to nodeID and gpuIDs.
 // gpuMemoryMiB == 0 reserves each GPU exclusively; gpuMemoryMiB > 0 shares each GPU
@@ -429,7 +453,7 @@ func (s *Store) AssignRunWithMemory(
 		if limit > 0 && len(gpuIDs) > 0 {
 			var active int
 			if err := tx.QueryRowContext(ctx, `
-				SELECT COUNT(*) FROM runs WHERE node_id = ? AND status IN ('assigned', 'preparing', 'running')
+				SELECT COUNT(*) FROM runs r WHERE node_id = ? AND `+reservedSQL+`
 				  AND json_array_length(gpu_ids_json) > 0`, activeNodeID).Scan(&active); err != nil {
 				return err
 			}
@@ -530,22 +554,14 @@ func checkGPUReservations(
 }
 
 const gpuHoldersSQL = `
-	SELECT r.id, r.gpu_memory_mib, held.value FROM runs r, json_each(r.gpu_ids_json) held
-	WHERE r.node_id = ? AND r.status IN ('assigned', 'preparing', 'running')
+	SELECT r.id, CASE WHEN r.status='lost' THEN 0 ELSE r.gpu_memory_mib END, held.value FROM runs r, json_each(r.gpu_ids_json) held
+	WHERE r.node_id = ? AND ` + reservedSQL + `
 	  AND held.value IN (SELECT value FROM json_each(?))
 	ORDER BY r.created_at, r.id`
 
-func (s *Store) MarkRunLost(ctx context.Context, runID, reason string, endedAt time.Time) (domain.Run, error) {
-	saved, _, err := s.markRunLost(ctx, runID, reason, endedAt, nil)
-	return saved, err
-}
-
-// MarkRunLostWithEvent marks a non-terminal run as lost and records its event in one transaction.
+// MarkRunLostWithEvent records an operator loss and reserves any assigned
+// node in the same transaction. Worker reports use the normal terminal path.
 func (s *Store) MarkRunLostWithEvent(ctx context.Context, runID, reason string, endedAt time.Time, event domain.Event) (domain.Run, domain.Event, error) {
-	return s.markRunLost(ctx, runID, reason, endedAt, &event)
-}
-
-func (s *Store) markRunLost(ctx context.Context, runID, reason string, endedAt time.Time, event *domain.Event) (domain.Run, domain.Event, error) {
 	var saved domain.Run
 	var savedEvent domain.Event
 	err := s.WriteTx(ctx, func(tx *Tx) error {
@@ -564,31 +580,32 @@ func (s *Store) markRunLost(ctx context.Context, runID, reason string, endedAt t
 		if err != nil {
 			return err
 		}
-		if event != nil {
-			prepared := *event
-			if prepared.ExperimentID == "" {
-				prepared.ExperimentID = saved.ExperimentID
-			}
-			if prepared.PlanID == "" {
-				prepared.PlanID = saved.CreatedByPlanID
-			}
-			if prepared.RunID == "" {
-				prepared.RunID = saved.ID
-			}
-			if prepared.Type == "" {
-				prepared.Type = "run_lost"
-			}
-			if len(prepared.Payload) == 0 {
-				payload, err := json.Marshal(map[string]string{"node_id": saved.NodeID})
-				if err != nil {
-					return err
-				}
-				prepared.Payload = payload
-			}
-			savedEvent, err = appendEvent(ctx, tx, prepared)
-			return err
+		prepared := event
+		if prepared.ExperimentID == "" {
+			prepared.ExperimentID = saved.ExperimentID
 		}
-		return nil
+		if prepared.PlanID == "" {
+			prepared.PlanID = saved.CreatedByPlanID
+		}
+		if prepared.RunID == "" {
+			prepared.RunID = saved.ID
+		}
+		if prepared.Type == "" {
+			prepared.Type = "run_lost"
+		}
+		if len(prepared.Payload) == 0 {
+			payload, err := json.Marshal(map[string]string{"node_id": saved.NodeID})
+			if err != nil {
+				return err
+			}
+			prepared.Payload = payload
+		}
+		savedEvent, err = appendEvent(ctx, tx, prepared)
+		if err == nil && saved.NodeID != "" {
+			prepared.Type = LostReservationEvent
+			_, err = appendEvent(ctx, tx, prepared)
+		}
+		return err
 	})
 	if err != nil {
 		return domain.Run{}, domain.Event{}, err
@@ -795,20 +812,25 @@ func validateHealthFlags(flags []domain.HealthFlag) error {
 	return nil
 }
 
-func scanRun(row rowScanner) (domain.Run, error) {
+func scanRun(row rowScanner) (domain.Run, error)       { return scanRunFields(row, false) }
+func scanRunDetail(row rowScanner) (domain.Run, error) { return scanRunFields(row, true) }
+func scanRunFields(row rowScanner, detail bool) (domain.Run, error) {
 	var run domain.Run
 	var variantID, baseVariantID, planID, retryID, supersededBy, nodeID sql.NullString
 	var termSignal, failureReason, startedAt, endedAt sql.NullString
 	var createdAt string
 	var matrixVars, command, datasets, weights, gpuIDs, flags, warnings []byte
-	if err := row.Scan(
+	fields := []any{
 		&run.ID, &run.ExperimentID, &variantID, &baseVariantID, &planID, &run.SeqScopeID,
 		&run.SeqNum, &run.Scope, &run.Priority, &run.StepName, &run.Kind, &run.Attempt, &retryID, &supersededBy,
 		&run.IdempotencyKey, &run.VariantRevision, &run.SnapshotCommit, &run.CodeTreeHash, &run.Fingerprint,
 		&matrixVars, &command, &run.DeclaredEnvHash, (*[]byte)(&run.ActualEnv), &datasets, &weights, &nodeID,
 		&gpuIDs, &run.GPUMemoryMiB, &run.Status, &flags, &run.LastStateSeq, &run.ExitCode, &termSignal, &failureReason,
-		(*[]byte)(&run.Metrics), &warnings, &createdAt, &startedAt, &endedAt,
-	); err != nil {
+		(*[]byte)(&run.Metrics), &warnings, &createdAt, &startedAt, &endedAt}
+	if detail {
+		fields = append(fields, &run.SourceCommit)
+	}
+	if err := row.Scan(fields...); err != nil {
 		return domain.Run{}, err
 	}
 	run.VariantID, run.BaseVariantID, run.CreatedByPlanID = variantID.String, baseVariantID.String, planID.String

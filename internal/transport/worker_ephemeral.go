@@ -2,10 +2,8 @@ package transport
 
 import (
 	"bufio"
-	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -15,7 +13,6 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"syscall"
 
 	"github.com/ennes323/perilea/internal/domain"
 )
@@ -96,33 +93,12 @@ func DeployAndStartEphemeral(ctx context.Context, opts SSHOptions, binaryPath st
 	if err := validateEphemeralSSH(opts); err != nil {
 		return err
 	}
-	// Open without blocking so a FIFO can be rejected by Stat.
-	binary, err := os.OpenFile(binaryPath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	source, cleanup, expectedSHA, err := openDistBinary(binaryPath)
 	if err != nil {
-		return fmt.Errorf("open distribution binary: %w", err)
+		return err
 	}
-	defer binary.Close()
-	info, err := binary.Stat()
-	if err != nil {
-		return fmt.Errorf("stat distribution binary: %w", err)
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("%w: distribution binary %q is not a regular file", domain.ErrInvalidArgument, binaryPath)
-	}
-	stamp := distBinaryStamp{info.Size(), info.ModTime().UnixNano(), distBinaryChangeTime(info)}
-	var source io.Reader = binary
-	digest, _ := distBinaryDigests.Load(binaryPath)
-	cached, ok := digest.(distBinaryDigest)
-	if !ok || cached.stamp != stamp {
-		data, err := io.ReadAll(binary)
-		if err != nil {
-			return fmt.Errorf("read distribution binary: %w", err)
-		}
-		cached = distBinaryDigest{stamp: stamp, sha: fmt.Sprintf("%x", sha256.Sum256(data))}
-		distBinaryDigests.Store(binaryPath, cached)
-		source = bytes.NewReader(data)
-	}
-	command := ephemeralShellCommand(deployEphemeralScript, opts.WorkRoot, ".perilea-"+domain.NewULID(), cached.sha)
+	defer cleanup()
+	command := ephemeralShellCommand(deployEphemeralScript, opts.WorkRoot, ".perilea-"+domain.NewULID(), expectedSHA)
 	return deployEphemeralSSH(ctx, opts, command, source)
 }
 
@@ -204,7 +180,14 @@ else
     mkdir -- "$r" || writable_root
     created=1
 fi
-trap 'if [ "$created" -eq 1 ]; then rm -rf -- "$r"; else rm -f -- "$tmp"; fi' 0
+rollback() {
+    rm -f -- "$tmp"
+    if [ "$created" -eq 1 ]; then
+        rm -f -- "$r/bin/perilea" "$r/.ephemeral"
+        rmdir -- "$r/bin" "$r" 2>/dev/null || :
+    fi
+}
+trap rollback 0
 trap 'exit 1' HUP INT TERM
 if [ "$created" -eq 1 ]; then
     printf 'ephemeral\n' > "$r/.ephemeral" || writable_root
@@ -293,6 +276,58 @@ worker_exited() {
     '
 }
 
+# A second Worker can be reachable through an unrecognized SSH alias.
+# Do not follow symlinks or inspect the outer Worker's own marker and lock.
+check_nested_roots() {
+    find "$r" -mindepth 2 \
+        \( -type d \( -path "$r/cache/trees" -o -path "$r/cache/blobs" -o \
+            -path "$r/cache/envs" -o -path "$r/cache/datasets" \) -prune \) -o \
+        \( -type d -path "$r/runs/*/*" \( -name work -o -name out -o -name weights -o -name refs \) \
+            -exec /bin/sh -c '
+                run=${2%/*}
+                [ "${run%/*}" = "$1/runs" ] || exit 1
+                for meta in "$run/spec.json" "$run/state.json"; do
+                    if [ ! -L "$meta" ] && [ -f "$meta" ]; then exit 0; fi
+                done
+                exit 1
+            ' sh "$r" {} \; -prune \) -o \
+        \( -type f \( -name worker.lock -o -name .ephemeral \) -exec /bin/sh -ec '
+            refused() {
+                printf "nested Worker root or unverifiable lock: %s\\n" "$dir" >&2
+                exit 1
+            }
+            unlocked() {
+                if command -v flock >/dev/null 2>&1; then
+                    flock -n 8
+                elif command -v python3 >/dev/null 2>&1; then
+                    python3 -c "import fcntl; fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)"
+                else
+                    return 1
+                fi
+            }
+            for p do
+                dir=${p%/*}
+                [ ! -L "$p" ] && [ -f "$p" ] || refused
+                case "$p" in
+                    */worker.lock)
+                        if [ -d "$dir/runs" ] || [ -e "$dir/worker.sock" ]; then refused; fi
+                        unlocked 8<"$p" || refused
+                        ;;
+                    */.ephemeral)
+                        if [ -d "$dir/bin" ] || [ -f "$dir/worker.lock" ] || [ -d "$dir/runs" ]; then
+                            size=$(wc -c <"$p") || refused
+                            if [ "$size" -eq 9 ] || [ "$size" -eq 10 ]; then
+                                marker=$(cat <"$p") || refused
+                                if [ "$marker" = ephemeral ]; then refused; fi
+                            fi
+                        fi
+                        ;;
+                esac
+            done
+        ' sh {} + \) || exit 1
+}
+check_nested_roots
+
 if [ -f "$r/worker.pid" ]; then
     pid=$(cat -- "$r/worker.pid")
     case "$pid" in
@@ -327,7 +362,24 @@ if [ -f "$r/worker.pid" ]; then
             ;;
     esac
 fi
-find "$r" -mindepth 1 -maxdepth 1 ! -name '.ephemeral' -exec rm -rf -- {} +
+# A missing or stale PID is not proof of exit. Hold the same flock as
+# Worker.New through cleanup, including when a Worker was signalled.
+lock_error() {
+    printf '%s\n' 'cannot establish worker.lock quiescence' >&2
+    exit 1
+}
+umask 077
+[ ! -L "$r/worker.lock" ] && { [ ! -e "$r/worker.lock" ] || [ -f "$r/worker.lock" ]; } || lock_error
+exec 9<>"$r/worker.lock"
+if command -v flock >/dev/null 2>&1; then
+    flock -n 9 || lock_error
+elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)' || lock_error
+else
+    lock_error
+fi
+check_nested_roots
+find "$r" -mindepth 1 -maxdepth 1 ! -name '.ephemeral' ! -name 'worker.lock' -exec rm -rf -- {} +
 # Restore the marker only in the original directory, even if its path is replaced.
 cd "$r"
 restore_marker() {
@@ -337,7 +389,7 @@ restore_marker() {
 }
 trap restore_marker 0
 trap 'exit 1' HUP INT TERM
-rm -f .ephemeral
+rm -f worker.lock .ephemeral
 rmdir "$r"
 trap - 0 HUP INT TERM
 `

@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
-	"slices"
 	"time"
 
 	"github.com/ennes323/perilea/internal/domain"
@@ -14,6 +14,98 @@ import (
 	"github.com/ennes323/perilea/internal/store"
 	"github.com/ennes323/perilea/internal/transport"
 )
+
+// Read one extra row to distinguish a complete page from a truncated one.
+// The store treats a negative SQL limit as unbounded.
+func lookaheadLimit(limit int) int {
+	if limit <= 0 || limit == math.MaxInt {
+		return -1
+	}
+	return limit + 1
+}
+
+func ledgerPage[T any](rows []T, err error, limit int, project func(T) transport.LedgerItem) (transport.LedgerListResponse, error) {
+	if err != nil {
+		return transport.LedgerListResponse{}, err
+	}
+	truncated := limit > 0 && len(rows) > limit
+	if truncated {
+		rows = rows[:limit]
+	}
+	items := make([]transport.LedgerItem, len(rows))
+	for i, row := range rows {
+		items[i] = project(row)
+	}
+	return transport.LedgerListResponse{Items: items, Truncated: truncated}, nil
+}
+
+func (h *Hub) ListExperiments(ctx context.Context, req transport.LedgerListRequest) (transport.LedgerListResponse, error) {
+	if req.Limit < 0 {
+		return transport.LedgerListResponse{}, fmt.Errorf("%w: negative limit", domain.ErrInvalidArgument)
+	}
+	rows, err := h.store.ListExperimentsLimited(ctx, req.IncludeArchived, lookaheadLimit(req.Limit))
+	return ledgerPage(rows, err, req.Limit, func(e domain.Experiment) transport.LedgerItem {
+		return transport.LedgerItem{ID: e.ID, Name: e.Name, CurrentName: e.CurrentName, CreatedAt: e.CreatedAt, ArchivedAt: e.ArchivedAt}
+	})
+}
+
+func (h *Hub) listExperiment(ctx context.Context, req transport.LedgerListRequest) (domain.Experiment, error) {
+	if req.Limit < 0 {
+		return domain.Experiment{}, fmt.Errorf("%w: negative limit", domain.ErrInvalidArgument)
+	}
+	if req.ExperimentName == "" {
+		return domain.Experiment{}, nil
+	}
+	return h.store.GetExperimentByName(ctx, req.ExperimentName)
+}
+
+func (h *Hub) ListVariants(ctx context.Context, req transport.LedgerListRequest) (transport.LedgerListResponse, error) {
+	if req.ExperimentName == "" {
+		return transport.LedgerListResponse{}, fmt.Errorf("%w: experiment name is required", domain.ErrInvalidArgument)
+	}
+	exp, err := h.listExperiment(ctx, req)
+	if err != nil {
+		return transport.LedgerListResponse{}, err
+	}
+	if !req.IncludeArchived && exp.ArchivedAt != nil {
+		return transport.LedgerListResponse{Items: []transport.LedgerItem{}}, nil
+	}
+	rows, err := h.store.ListVariantsLimited(ctx, exp.ID, req.IncludeArchived, lookaheadLimit(req.Limit))
+	return ledgerPage(rows, err, req.Limit, func(v domain.Variant) transport.LedgerItem {
+		return transport.LedgerItem{ID: v.ID, ExperimentID: v.ExperimentID, Name: v.Name, CurrentName: v.CurrentName, Revision: v.Revision, CreatedAt: v.CreatedAt, ArchivedAt: v.ArchivedAt}
+	})
+}
+
+func (h *Hub) ListPlans(ctx context.Context, req transport.LedgerListRequest) (transport.LedgerListResponse, error) {
+	exp, err := h.listExperiment(ctx, req)
+	if err != nil {
+		return transport.LedgerListResponse{}, err
+	}
+	rows, err := h.store.ListPlanIndex(ctx, exp.ID, req.IncludeArchived, lookaheadLimit(req.Limit))
+	return ledgerPage(rows, err, req.Limit, func(p domain.Plan) transport.LedgerItem {
+		item := transport.LedgerItem{ID: p.ID, ExperimentID: p.ExperimentID, Name: p.Name, Status: string(p.Status), CreatedAt: p.CreatedAt}
+		var marker struct {
+			Scratch bool `json:"hub_scratch"`
+		}
+		if len(p.Spec) > 0 && json.Unmarshal(p.Spec, &marker) == nil && marker.Scratch {
+			item.Scope = domain.RunScopeScratch
+		}
+		return item
+	})
+}
+
+func (h *Hub) ListRunsPage(ctx context.Context, req transport.LedgerListRequest) (transport.LedgerListResponse, error) {
+	exp, err := h.listExperiment(ctx, req)
+	if err != nil {
+		return transport.LedgerListResponse{}, err
+	}
+	rows, err := h.store.ListRunsFiltered(ctx, store.RunFilter{ExperimentID: exp.ID, ExcludeArchived: !req.IncludeArchived,
+		IncludeScratch: true, IncludeSuperseded: true, Limit: lookaheadLimit(req.Limit)})
+	return ledgerPage(rows, err, req.Limit, func(r domain.Run) transport.LedgerItem {
+		return transport.LedgerItem{ID: r.ID, ExperimentID: r.ExperimentID, Status: string(r.Status), Scope: r.Scope, StepName: r.StepName,
+			VariantID: r.VariantID, CreatedByPlanID: r.CreatedByPlanID, CreatedAt: r.CreatedAt}
+	})
+}
 
 // refuseOldName refuses a write that names a target by one of its earlier names.
 func refuseOldName(kind, requested, current string) error {
@@ -159,48 +251,46 @@ func (h *Hub) refuseOpenWorkspace(ctx context.Context, exp domain.Experiment, ta
 	return nil
 }
 
-// reportCurrentNames maps the initial names that report shows to the current names of renamed
-// targets of exp. A target counts when its initial name is a string anywhere in the report, at
-// any depth. It returns nil when no such target is renamed, so the report JSON stays as before.
-func reportCurrentNames(ctx context.Context, st *store.Store, exp domain.Experiment, report any) (*domain.CurrentNames, error) {
+// Display-only annotations must never infer a target from a note, metric,
+// command, step or arm label that happens to match a ledger name.
+type displayedTargets struct {
+	experiment string
+	variants   map[string]bool
+}
+
+func newTargets(experiment string) displayedTargets {
+	return displayedTargets{experiment, make(map[string]bool)}
+}
+
+func (t displayedTargets) design(v *domain.PlanDesignVerification, arms bool) {
+	if v == nil {
+		return
+	}
+	if !arms {
+		t.variants[v.Baseline] = true
+	}
+	for _, f := range v.Findings {
+		t.variants[f.VariantName] = true
+	}
+	for _, o := range v.Observations {
+		t.variants[o.VariantName] = true
+	}
+	for _, a := range v.AcceptanceResults {
+		t.variants[a.VariantName] = true
+	}
+}
+
+func reportCurrentNames(ctx context.Context, st *store.Store, exp domain.Experiment, shown displayedTargets) (*domain.CurrentNames, error) {
 	variants, err := st.ListVariants(ctx, exp.ID, true)
 	if err != nil {
 		return nil, err
 	}
-	if exp.CurrentName == "" && !slices.ContainsFunc(variants, func(v domain.Variant) bool { return v.CurrentName != "" }) {
-		return nil, nil
-	}
-	data, err := json.Marshal(report)
-	if err != nil {
-		return nil, err
-	}
-	var decoded any
-	if err := json.Unmarshal(data, &decoded); err != nil {
-		return nil, err
-	}
-	shown := make(map[string]bool)
-	var walk func(any)
-	walk = func(value any) {
-		switch value := value.(type) {
-		case string:
-			shown[value] = true
-		case []any:
-			for _, item := range value {
-				walk(item)
-			}
-		case map[string]any:
-			for _, item := range value {
-				walk(item)
-			}
-		}
-	}
-	walk(decoded)
 	names := &domain.CurrentNames{}
-	if exp.CurrentName != "" && shown[exp.Name] {
+	if exp.CurrentName != "" && shown.experiment == exp.Name {
 		names.Experiment = exp.CurrentName
 	}
 	for _, v := range variants {
-		if v.CurrentName != "" && shown[v.Name] {
+		if v.CurrentName != "" && shown.variants[v.Name] {
 			if names.Variants == nil {
 				names.Variants = make(map[string]string)
 			}

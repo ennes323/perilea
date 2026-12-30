@@ -55,6 +55,33 @@ func (s *Store) CreatePlanWithSlots(ctx context.Context, plan domain.Plan, slots
 		if err != nil {
 			return err
 		}
+		var saved domain.SavedPlanSpec
+		if err := domain.UnmarshalJSONNumbers(plan.Spec, &saved); err != nil {
+			return err
+		}
+		if saved.Scratch {
+			if err := tx.EnsureV4Feature(ctx, FeatureScratchDAGPlans); err != nil {
+				return err
+			}
+		}
+		if saved.HasArmResources() {
+			if err := tx.EnsureV4Feature(ctx, FeatureArmStepResources); err != nil {
+				return err
+			}
+		}
+		if len(saved.HubExternalInputs) > 0 {
+			if err := tx.EnsureV4Feature(ctx, FeatureHubExternalInputs); err != nil {
+				return err
+			}
+			for _, in := range saved.HubExternalInputs {
+				if err := tx.checkExternalInput(ctx, plan.ExperimentID, in); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO plan_external_inputs(plan_id,step_name,artifact_id) VALUES(?,?,?)", plan.ID, in.Step, in.ArtifactID); err != nil {
+					return err
+				}
+			}
+		}
 		savedSlots, err = insertPlanSlots(ctx, tx, savedPlan.ID, slots)
 		if err != nil {
 			return err
@@ -92,7 +119,7 @@ func insertPlanSlots(ctx context.Context, tx *Tx, planID string, slots []domain.
 
 // GetPlansByIDs returns the plans that exist, keyed by ID. An absent ID has no entry.
 func (s *Store) GetPlansByIDs(ctx context.Context, ids []string) (map[string]domain.Plan, error) {
-	return getPlansByIDs(ctx, s.reader, ids)
+	return readLedger(ctx, s, func(tx *sql.Tx, _ bool) (map[string]domain.Plan, error) { return getPlansByIDs(ctx, tx, ids) })
 }
 
 // GetPlansByIDs reads inside the transaction.
@@ -107,7 +134,7 @@ func getPlansByIDs(ctx context.Context, q rowsQuerier, ids []string) (map[string
 const plansByIDsSQL = "SELECT " + planColumns + " FROM plans WHERE id IN (SELECT value FROM json_each(?))"
 
 func (s *Store) GetPlanByID(ctx context.Context, id string) (domain.Plan, error) {
-	return getPlanByID(ctx, s.reader, id)
+	return readLedger(ctx, s, func(tx *sql.Tx, _ bool) (domain.Plan, error) { return getPlanByID(ctx, tx, id) })
 }
 
 // GetPlanByID reads inside the transaction.
@@ -121,14 +148,16 @@ func getPlanByID(ctx context.Context, q sqlQuerier, id string) (domain.Plan, err
 }
 
 func (s *Store) GetPlanByClientRequestID(ctx context.Context, clientReqID string) (domain.Plan, error) {
-	plan, err := scanPlan(s.reader.QueryRowContext(ctx,
-		"SELECT "+planColumns+" FROM plans WHERE client_request_id = ?", clientReqID))
-	return plan, mapLookupError(err, "plan", clientReqID)
+	return readLedger(ctx, s, func(tx *sql.Tx, _ bool) (domain.Plan, error) {
+		plan, err := scanPlan(tx.QueryRowContext(ctx,
+			"SELECT "+planColumns+" FROM plans WHERE client_request_id = ?", clientReqID))
+		return plan, mapLookupError(err, "plan", clientReqID)
+	})
 }
 
 // ListActivePlans preserves experiment initial-name order and ListPlans tie breaks.
 func (s *Store) ListActivePlans(ctx context.Context) ([]domain.Plan, error) {
-	return listActivePlans(ctx, s.reader)
+	return readLedger(ctx, s, func(tx *sql.Tx, _ bool) ([]domain.Plan, error) { return listActivePlans(ctx, tx) })
 }
 
 // ListActivePlans reads inside the transaction.
@@ -142,8 +171,22 @@ func listActivePlans(ctx context.Context, q rowsQuerier) ([]domain.Plan, error) 
  WHERE p.status='active' ORDER BY e.name,p.created_at DESC,p.id DESC`)
 }
 
+// ListPlanIndex omits saved specs, which may contain large submission snapshots.
+func (s *Store) ListPlanIndex(ctx context.Context, experimentID string, includeArchived bool, limit int) ([]domain.Plan, error) {
+	query := `SELECT p.id,p.experiment_id,NULL,p.name,CASE WHEN json_extract(p.spec_json,'$.hub_scratch')=1 THEN '{"hub_scratch":true}' ELSE NULL END,p.status,p.created_at
+ FROM plans p JOIN experiments e ON e.id=p.experiment_id WHERE (? OR e.archived_at IS NULL)`
+	args := []any{includeArchived}
+	if experimentID != "" {
+		query += " AND p.experiment_id=?"
+		args = append(args, experimentID)
+	}
+	return readLedger(ctx, s, func(tx *sql.Tx, _ bool) ([]domain.Plan, error) {
+		return queryList(ctx, tx, scanPlan, query+" ORDER BY p.created_at DESC,p.id DESC LIMIT ?", append(args, limit)...)
+	})
+}
+
 func (s *Store) ListPlans(ctx context.Context, experimentID string, statuses ...domain.PlanStatus) ([]domain.Plan, error) {
-	return listPlans(ctx, s.reader, experimentID, statuses)
+	return readLedger(ctx, s, func(tx *sql.Tx, _ bool) ([]domain.Plan, error) { return listPlans(ctx, tx, experimentID, statuses) })
 }
 
 // ListPlans reads inside the transaction.
@@ -166,19 +209,6 @@ func plansQuery(experimentID string, statuses []domain.PlanStatus) (string, []an
 		}
 	}
 	return query + " ORDER BY created_at DESC, id DESC", args
-}
-
-func (s *Store) UpdatePlanStatus(ctx context.Context, planID string, status domain.PlanStatus) (domain.Plan, error) {
-	var plan domain.Plan
-	err := s.WriteTx(ctx, func(tx *Tx) error {
-		var err error
-		plan, err = updatePlanStatus(ctx, tx, planID, status)
-		return err
-	})
-	if err != nil {
-		return domain.Plan{}, err
-	}
-	return plan, nil
 }
 
 func (s *Store) UpdatePlanStatusWithEvent(ctx context.Context, planID string, status domain.PlanStatus, event domain.Event) (domain.Plan, domain.Event, error) {
@@ -347,20 +377,6 @@ func updatePlanSlotStatus(ctx context.Context, tx *Tx, id string, status domain.
 	return planID, mapLookupError(err, "plan slot", id)
 }
 
-func (s *Store) CancelPlanAndFindUnreferencedRuns(ctx context.Context, planID string) (domain.Plan, []string, error) {
-	var plan domain.Plan
-	var runs []string
-	err := s.WriteTx(ctx, func(tx *Tx) error {
-		var err error
-		plan, runs, err = cancelPlan(ctx, tx, planID)
-		return err
-	})
-	if err != nil {
-		return domain.Plan{}, nil, err
-	}
-	return plan, runs, nil
-}
-
 func (s *Store) CancelPlanAndFindUnreferencedRunsWithEvent(ctx context.Context, planID string, event domain.Event) (domain.Plan, []string, domain.Event, error) {
 	var runs []string
 	plan, saved, err := s.writePlanChange(ctx, event, "plan_cancelled", func(tx *Tx) (domain.Plan, error) {
@@ -451,4 +467,49 @@ func scanPlanSlot(row rowScanner) (domain.PlanSlot, error) {
 	}
 	slot.VariantID, slot.CurrentRunID = variantID.String, runID.String
 	return slot, nil
+}
+
+// Serialize the final availability check with deletion and publication.
+func (tx *Tx) checkExternalInput(ctx context.Context, experimentID string, in domain.SavedPlanExternalInput) error {
+	var ok bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM artifacts a JOIN runs r ON r.id=a.run_id
+ WHERE a.id=? AND a.run_id=? AND a.name=? AND a.sha256=? AND r.experiment_id=? AND
+ EXISTS(SELECT 1 FROM artifact_locations l WHERE l.artifact_id=a.id AND l.state='present'))`, in.ArtifactID, in.RunID, in.ArtifactName, in.SHA256, experimentID).Scan(&ok)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("%w: %w: %s/%s", ErrExternalInput, domain.ErrPrecondition, in.RunID, in.ArtifactName)
+	}
+	return nil
+}
+
+// ErrExternalInput indicates that a pinned producer artifact can no longer be bound.
+var ErrExternalInput = errors.New("external input changed or unavailable")
+
+func (tx *Tx) checkSlotInputs(ctx context.Context, slotID, experimentID string) error {
+	if !tx.hasV4 || slotID == "" {
+		return nil
+	}
+	var step string
+	var raw []byte
+	err := tx.QueryRowContext(ctx, `SELECT s.step_name,json_extract(p.spec_json,'$.hub_external_inputs') FROM plan_slots s JOIN plans p ON s.plan_id=p.id WHERE s.id=?`, slotID).Scan(&step, &raw)
+	if err != nil {
+		return mapLookupError(err, "plan slot", slotID)
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	var inputs []domain.SavedPlanExternalInput
+	if err := domain.UnmarshalJSONNumbers(raw, &inputs); err != nil {
+		return err
+	}
+	for _, in := range inputs {
+		if in.Step == step {
+			if err := tx.checkExternalInput(ctx, experimentID, in); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

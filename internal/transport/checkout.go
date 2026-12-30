@@ -60,13 +60,13 @@ func ExtractCheckout(ctx context.Context, client CheckoutReader, runID, dir stri
 		return 0, err
 	}
 	defer root.Close()
-	return publishCheckout(root, stage)
+	return publishCheckout(ctx, root, stage)
 }
 
 // publishCheckout checks the complete staged snapshot against dir before it
 // publishes an entry. It creates entries exclusively, creates links last, and
 // removes the entries that it created when publication fails.
-func publishCheckout(root *os.Root, stage string) (count int, err error) {
+func publishCheckout(ctx context.Context, root *os.Root, stage string) (count int, err error) {
 	tree := domain.NewLinkTree()
 	var dirs, files []string
 	err = fs.WalkDir(os.DirFS(stage), ".", func(name string, entry fs.DirEntry, err error) error {
@@ -121,6 +121,9 @@ func publishCheckout(root *os.Root, stage string) (count int, err error) {
 		}
 	}()
 	for _, local := range dirs {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		if err := root.Mkdir(local, 0o755); err != nil {
 			return 0, fmt.Errorf("extract checkout entry %q: %w", local, err)
 		}
@@ -128,6 +131,9 @@ func publishCheckout(root *os.Root, stage string) (count int, err error) {
 	}
 	stageName := filepath.Base(stage)
 	for _, local := range files {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		stagedRel := filepath.Join(stageName, local)
 		err := root.Link(stagedRel, local)
 		if err != nil && !errors.Is(err, os.ErrExist) {
@@ -138,12 +144,15 @@ func publishCheckout(root *os.Root, stage string) (count int, err error) {
 		}
 		created = append(created, local)
 	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	links, err := createCheckoutLinks(root, tree)
 	created = append(created, links...)
 	if err != nil {
 		return 0, err
 	}
-	return len(files) + len(links), nil
+	return len(files) + len(links), ctx.Err()
 }
 
 // createCheckoutLinks creates the links of a checked tree exclusively and then

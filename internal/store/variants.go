@@ -196,32 +196,21 @@ func getVariantByName(ctx context.Context, q sqlQuerier, experimentID, name stri
 }
 
 func (s *Store) ListVariants(ctx context.Context, experimentID string, includeArchived bool) ([]domain.Variant, error) {
-	return listVariants(ctx, s.reader, experimentID, includeArchived)
+	return s.ListVariantsLimited(ctx, experimentID, includeArchived, -1)
+}
+
+func (s *Store) ListVariantsLimited(ctx context.Context, experimentID string, includeArchived bool, limit int) ([]domain.Variant, error) {
+	return listVariants(ctx, s.reader, experimentID, includeArchived, limit)
 }
 
 // ListVariants reads inside the transaction.
 func (tx *Tx) ListVariants(ctx context.Context, experimentID string, includeArchived bool) ([]domain.Variant, error) {
-	return listVariants(ctx, tx, experimentID, includeArchived)
+	return listVariants(ctx, tx, experimentID, includeArchived, -1)
 }
 
-func listVariants(ctx context.Context, q rowsQuerier, experimentID string, includeArchived bool) ([]domain.Variant, error) {
+func listVariants(ctx context.Context, q rowsQuerier, experimentID string, includeArchived bool, limit int) ([]domain.Variant, error) {
 	return queryList(ctx, q, scanVariant, "SELECT "+variantColumns+`
-		FROM variants WHERE experiment_id = ? AND (? OR archived_at IS NULL) ORDER BY variants.name`, experimentID, includeArchived)
-}
-
-func (s *Store) UpdateVariantNotes(ctx context.Context, id string, note, conclusion *string) (domain.Variant, error) {
-	var variant domain.Variant
-	err := s.WriteTx(ctx, func(tx *Tx) error {
-		var err error
-		variant, err = scanVariant(tx.QueryRowContext(ctx, `
-			UPDATE variants SET note = COALESCE(?, note), conclusion = COALESCE(?, conclusion)
-			WHERE id = ? RETURNING `+variantColumns, note, conclusion, id))
-		return mapLookupError(err, "variant", id)
-	})
-	if err != nil {
-		return domain.Variant{}, err
-	}
-	return variant, nil
+		FROM variants WHERE experiment_id = ? AND (? OR archived_at IS NULL) ORDER BY variants.name LIMIT ?`, experimentID, includeArchived, limit)
 }
 
 // GetVariantRevision returns the latest revision when revision is nonpositive.
@@ -240,9 +229,9 @@ func (s *Store) GetVariantRevision(ctx context.Context, variantID string, revisi
 	return rev, mapLookupError(err, "variant revision", key)
 }
 
-func (s *Store) ListVariantRevisions(ctx context.Context, variantID string) ([]domain.VariantRevision, error) {
-	return queryList(ctx, s.reader, scanRevision,
-		"SELECT "+revisionColumns+" FROM variant_revisions WHERE variant_id = ? ORDER BY revision ASC", variantID)
+// ListAllVariantRevisions includes archived variants and historical revisions.
+func (s *Store) ListAllVariantRevisions(ctx context.Context) ([]domain.VariantRevision, error) {
+	return queryList(ctx, s.reader, scanRevision, "SELECT "+revisionColumns+" FROM variant_revisions")
 }
 
 func scanVariant(row rowScanner) (domain.Variant, error) {

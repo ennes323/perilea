@@ -61,8 +61,21 @@ func hubClientForAddress(hubHome, hubAddr string) (*transport.HubClient, error) 
 	return transport.NewHubClient(sock), nil
 }
 
-func addTool[In, Out any](server *mcp.Server, name, description string, call func(context.Context, In) (Out, error)) {
-	mcp.AddTool[In, any](server, &mcp.Tool{Name: name, Description: description}, func(ctx context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
+// Use the riskiest operation a tool can perform, including commands it schedules.
+type toolEffect int
+
+const (
+	destructive toolEffect = iota
+	readOnly
+)
+
+func addTool[In, Out any](server *mcp.Server, effect toolEffect, name, description string, call func(context.Context, In) (Out, error)) {
+	tool := &mcp.Tool{Name: name, Description: description, Annotations: &mcp.ToolAnnotations{
+		ReadOnlyHint:    effect == readOnly,
+		DestructiveHint: new(effect == destructive),
+		IdempotentHint:  effect == readOnly,
+	}}
+	mcp.AddTool[In, any](server, tool, func(ctx context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
 		out, err := call(ctx, in)
 		if err != nil {
 			return nil, nil, err

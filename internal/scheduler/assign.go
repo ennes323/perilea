@@ -250,7 +250,7 @@ func reserveDrainGPUs(run QueuedRun, nodes []NodeSnapshot, allocated map[string]
 			}
 		}
 		need := run.GPUsRequired - freeCount
-		if need <= 0 || len(busy) == 0 {
+		if need <= 0 || len(busy) < need {
 			continue
 		}
 		slices.SortFunc(busy, func(a, b gpuCandidate) int {
@@ -364,8 +364,26 @@ func (run QueuedRun) allowsNode(node domain.Node) bool {
 		slices.Contains(run.AllowedNodes, node.Name) || slices.Contains(run.AllowedNodes, node.ID)
 }
 
+// Eligible checks the live placement policy without requiring idle GPUs or ready assets.
+func (run QueuedRun) Eligible(node NodeSnapshot, opts AssignOptions) bool {
+	return run.allowsNode(node.Node) && node.hasRAM(opts.minRAM()) && run.hasPhysicalGPUs(node)
+}
+
+func (run QueuedRun) hasPhysicalGPUs(node NodeSnapshot) bool {
+	if run.GPUMemoryMiB == 0 {
+		return len(node.GPUs) >= run.GPUsRequired
+	}
+	capable := 0
+	for _, gpu := range node.GPUs {
+		if gpu.VRAMTotalMiB >= run.GPUMemoryMiB {
+			capable++
+		}
+	}
+	return capable >= run.GPUsRequired
+}
+
 func (run QueuedRun) readyOn(node NodeSnapshot, minRAM int64) bool {
-	return run.allowsNode(node.Node) && node.hasRAM(minRAM) &&
+	return run.Eligible(node, AssignOptions{MinRAMAvailMiB: minRAM}) &&
 		!slices.ContainsFunc(run.RequiredAssets, func(key AssetKey) bool { return !node.ReadyAssets[key] })
 }
 
@@ -441,13 +459,7 @@ func (run QueuedRun) CapacityReason(nodes []NodeSnapshot) string {
 			continue
 		}
 		eligible = true
-		var capable int
-		for _, gpu := range node.GPUs {
-			if gpu.VRAMTotalMiB >= run.GPUMemoryMiB {
-				capable++
-			}
-		}
-		if capable < run.GPUsRequired {
+		if !run.hasPhysicalGPUs(node) {
 			continue
 		}
 		enoughGPU = true

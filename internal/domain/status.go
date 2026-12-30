@@ -1,6 +1,33 @@
 package domain
 
-import "time"
+import (
+	"errors"
+	"time"
+)
+
+// StatusSelector identifies the requested scope, including an unresolved positional target.
+type StatusSelector struct {
+	ExperimentName string
+	PlanID         string
+	RunID          string
+	Target         string
+}
+
+// ResolveStatus preserves run, plan, experiment precedence on older Hubs that
+// ignore Target. Only a global response to a targeted query requires probes.
+func ResolveStatus(req StatusSelector, get func(StatusSelector) (StatusSummary, error)) (StatusSummary, error) {
+	summary, err := get(req)
+	if req.Target == "" || err != nil || summary.Scope != "global" {
+		return summary, err
+	}
+	for _, probe := range []StatusSelector{{RunID: req.Target}, {PlanID: req.Target}, {ExperimentName: req.Target}} {
+		summary, err = get(probe)
+		if !errors.Is(err, ErrNotFound) {
+			break
+		}
+	}
+	return summary, err
+}
 
 // HealthSummaryLevel is the top-level diagnostic indicator returned by status.
 type HealthSummaryLevel string

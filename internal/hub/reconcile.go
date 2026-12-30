@@ -14,6 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -31,6 +32,7 @@ import (
 )
 
 type nodeProbeResult struct {
+	probeSeq  uint64
 	node      domain.Node
 	worker    *workerConnection
 	probe     transport.WorkerProbe
@@ -41,7 +43,7 @@ type nodeProbeResult struct {
 }
 
 func (h *Hub) ReconcileOnce(ctx context.Context) error {
-	jobs, reconcileErr := h.reconcilePass(ctx, false)
+	jobs, reconcileErr := h.reconcilePass(ctx)
 	for _, job := range jobs {
 		select {
 		case <-job.done:
@@ -60,7 +62,7 @@ func (h *Hub) ReconcileOnce(ctx context.Context) error {
 	return reconcileErr
 }
 
-func (h *Hub) reconcilePass(ctx context.Context, background bool) ([]*pendingRunOutputs, error) {
+func (h *Hub) reconcilePass(ctx context.Context) ([]*pendingRunOutputs, error) {
 	h.passMu.Lock()
 	defer h.passMu.Unlock()
 
@@ -84,25 +86,28 @@ func (h *Hub) reconcilePass(ctx context.Context, background bool) ([]*pendingRun
 	// relocks and checks dirtyPlans before advancing plans.
 	h.reconcileMu.Unlock()
 
-	return h.collector.enqueue(h.daemonCtx, pending, background, h.collectRun), reconcileErr
+	return h.collector.enqueue(h.daemonCtx, pending, false, h.collectRun), reconcileErr
 }
 
 func (h *Hub) pollNode(ctx context.Context, node domain.Node) error {
 	result := h.probeForReconcile(ctx, node)
 	h.reconcileMu.Lock()
 	pending, runErr, nodeErr := h.applyPollResultsLocked(ctx, []nodeProbeResult{result})
-	// Queue collections and update probe backoff outside the lock. On success,
+	// Serialize failed-probe backoff with retirement. A stale poll that
+	// was discarded after retirement has no live failure clock.
+	admitted := h.nodeProbeSeq[node.ID] == result.probeSeq
+	if _, failing := h.firstFailAt[node.ID]; admitted && result.err != nil && node.Status == domain.NodeStatusOffline && failing {
+		h.probeMu.Lock()
+		h.probeAfter[node.ID] = h.cfg.Clock().Add(min(4*h.cfg.PollInterval, h.cfg.DisconnectTimeout))
+		h.probeMu.Unlock()
+	}
+	// Queue collections outside the lock. On success,
 	// scheduleReadyLocked resumes under lock. At dispatch, scheduleDispatch
 	// checks the live connection, endpoint, online status, GPUs, instance,
 	// applicable plan slot and assignment conflicts.
 	h.reconcileMu.Unlock()
 	h.collector.enqueue(h.daemonCtx, pending, true, h.collectRun)
-	if result.err != nil {
-		if node.Status == domain.NodeStatusOffline {
-			h.probeMu.Lock()
-			h.probeAfter[node.ID] = h.cfg.Clock().Add(min(4*h.cfg.PollInterval, h.cfg.DisconnectTimeout))
-			h.probeMu.Unlock()
-		}
+	if !admitted || result.err != nil {
 		return errors.Join(nodeErr, runErr)
 	}
 	h.resetProbe(node.ID)
@@ -124,7 +129,7 @@ func (h *Hub) collectRun(job *pendingRunOutputs) error {
 
 	collected, err := h.fetchRunOutputs(ctx, job.node, job.report)
 	if err != nil {
-		return fmt.Errorf("collect run %s: %w", run.ID, err)
+		return errors.Join(fmt.Errorf("collect run %s: %w", run.ID, err), h.diagnoseFetch(ctx, run, err))
 	}
 	h.reconcileMu.Lock()
 	defer h.reconcileMu.Unlock()
@@ -157,7 +162,7 @@ func (h *Hub) filterTerminalReports(ctx context.Context, result *nodeProbeResult
 			ids = append(ids, report.RunID)
 		}
 	}
-	terminal, err := h.store.ListTerminalRunIDs(ctx, ids)
+	terminal, err := h.store.ListSettledRunIDs(ctx, ids)
 	if err != nil || len(terminal) == 0 {
 		return // The normal locked path can verify the whole probe.
 	}
@@ -168,7 +173,7 @@ func (h *Hub) filterTerminalReports(ctx context.Context, result *nodeProbeResult
 	// A Worker may retain the original slice.
 	remaining := make([]transport.WorkerRunReport, 0, len(reports)-len(terminal))
 	for _, report := range reports {
-		if !skip[report.RunID] {
+		if !report.Status.IsTerminal() || !skip[report.RunID] {
 			remaining = append(remaining, report)
 		}
 	}
@@ -178,7 +183,7 @@ func (h *Hub) filterTerminalReports(ctx context.Context, result *nodeProbeResult
 func (h *Hub) probeNode(ctx context.Context, node domain.Node) nodeProbeResult {
 	ctx, cancel := context.WithTimeout(ctx, h.cfg.ProbeTimeout)
 	defer cancel()
-	result := nodeProbeResult{node: node}
+	result := nodeProbeResult{node: node, probeSeq: h.probeSeq.Add(1)}
 	result.worker, result.err = h.workerFor(ctx, node)
 	result.startedAt = h.cfg.Clock()
 	if result.err == nil {
@@ -188,15 +193,39 @@ func (h *Hub) probeNode(ctx context.Context, node domain.Node) nodeProbeResult {
 	if result.err == nil {
 		result.err = ctx.Err()
 	}
-	if result.err != nil {
-		h.registry.evict(node, result.worker, false)
+	if result.err == nil {
+		h.registry.setWorkerProbe(result.worker, result.probeSeq, result.probe)
 	}
 	return result
+}
+
+// Only the first observation after restart needs a wall-clock baseline.
+// A replay rechecks the observation already committed before releasing the lock.
+func (h *Hub) admitNodeProbeLocked(current domain.Node, result nodeProbeResult, replay bool) bool {
+	if !sameWorkerEndpoint(current, result.node) {
+		return false
+	}
+	floor, known := h.nodeProbeSeq[current.ID]
+	if replay {
+		return known && result.probeSeq == floor
+	}
+	if known {
+		return result.probeSeq > floor
+	}
+	last := current.LastHeartbeatAt
+	return last == nil || !result.probedAt.Before(*last) || last.After(h.cfg.Clock())
+}
+
+func (h *Hub) currentProbeConnection(result nodeProbeResult) bool {
+	current := h.registry.current(result.node.ID)
+	return current == result.worker || result.err != nil && !current.matches(result.node)
 }
 
 // applyPollResultsLocked requires h.reconcileMu.Lock.
 // May temporarily release and reacquire h.reconcileMu during I/O via redispatchMissingRunsLocked.
 func (h *Hub) applyPollResultsLocked(ctx context.Context, results []nodeProbeResult) (pending []pendingRunOutputs, runErr, nodeErr error) {
+	specs := make(planSpecs)
+	exps := make(passExperiments)
 	for _, result := range results {
 		if err := errors.Join(ctx.Err(), h.daemonCtx.Err()); err != nil {
 			return pending, runErr, errors.Join(nodeErr, err)
@@ -209,12 +238,7 @@ func (h *Hub) applyPollResultsLocked(ctx context.Context, results []nodeProbeRes
 			nodeErr = errors.Join(nodeErr, err)
 			continue
 		}
-		if !sameWorkerEndpoint(node, result.node) ||
-			(node.LastHeartbeatAt != nil && result.probedAt.Before(*node.LastHeartbeatAt)) {
-			continue
-		}
-		current := h.registry.current(node.ID)
-		if (result.err == nil && current != result.worker) || (result.err != nil && current != result.worker && current.matches(node)) {
+		if !h.admitNodeProbeLocked(node, result, false) || !h.currentProbeConnection(result) {
 			continue
 		}
 		result.node = node
@@ -230,10 +254,11 @@ func (h *Hub) applyPollResultsLocked(ctx context.Context, results []nodeProbeRes
 			nodeErr = errors.Join(nodeErr, err)
 			continue
 		}
+		h.preloadSpecs(ctx, active, specs, false)
 		runErr = errors.Join(runErr, h.updateDetachedLocked(ctx, node.ID, active, false))
 		allocations := gpuAllocations(result.probe.GPUs, active)
 		for _, report := range result.probe.Runs {
-			terminal, err := h.observeRunLocked(ctx, node, result.probe, report, allocations)
+			terminal, err := h.observeRunLocked(ctx, node, result.probe, report, allocations, specs)
 			if err != nil {
 				runErr = errors.Join(runErr, fmt.Errorf("reconcile run %s: %w", report.RunID, err))
 			}
@@ -241,7 +266,7 @@ func (h *Hub) applyPollResultsLocked(ctx context.Context, results []nodeProbeRes
 				pending = append(pending, pendingRunOutputs{node: node, report: report})
 			}
 		}
-		runErr = errors.Join(runErr, h.redispatchMissingRunsLocked(ctx, node, result, active))
+		runErr = errors.Join(runErr, h.redispatchMissingRunsLocked(ctx, node, result, active, specs, exps))
 	}
 	return pending, runErr, nodeErr
 }
@@ -258,7 +283,7 @@ func (h *Hub) reconcileNodeLocked(ctx context.Context, node domain.Node) (domain
 	if err != nil {
 		return node, err
 	}
-	if !sameWorkerEndpoint(current, node) || current.LastHeartbeatAt != nil && current.LastHeartbeatAt.After(result.probedAt) {
+	if !h.admitNodeProbeLocked(current, result, false) || !h.currentProbeConnection(result) {
 		return current, nil
 	}
 	result.node = current
@@ -269,13 +294,53 @@ func (h *Hub) reconcileNodeLocked(ctx context.Context, node domain.Node) (domain
 	return updated, err
 }
 
+func (h *Hub) prepareReplay(ctx context.Context, worker *workerConnection, node domain.Node, run domain.Run, specs planSpecs, exps passExperiments) (transport.RunSpec, bool, error) {
+	meta, err := h.dispatchMetadata(ctx, run, domain.Plan{}, specs)
+	if err != nil {
+		return transport.RunSpec{}, false, err
+	}
+	spec, err := h.rebuildDispatchWithMetadata(ctx, run, node, meta, specs, exps)
+	if node.Mode != domain.NodeModeLocal {
+		return spec, err == nil, err
+	}
+	if err != nil {
+		return transport.RunSpec{}, false, err
+	}
+	ready, err := h.prepareAndVerifyLocal(ctx, worker, node, run, meta)
+	return spec, ready, err
+}
+
 // redispatchMissingRunsLocked requires h.reconcileMu.Lock.
 // May temporarily release and reacquire h.reconcileMu during I/O via dispatchRunLocked.
-func (h *Hub) redispatchMissingRunsLocked(ctx context.Context, node domain.Node, result nodeProbeResult, active []domain.Run) error {
+func (h *Hub) redispatchMissingRunsLocked(ctx context.Context, node domain.Node, result nodeProbeResult, active []domain.Run, specs planSpecs, exps passExperiments) error {
 	var retryErr error
+	var expIDs []string
+	seen := make(map[string]bool)
+	for _, run := range active {
+		if run.Status == domain.RunStatusAssigned && !result.reported[run.ID] && !seen[run.ExperimentID] && exps[run.ExperimentID].ID == "" {
+			expIDs = append(expIDs, run.ExperimentID)
+			seen[run.ExperimentID] = true
+		}
+	}
+	h.preloadExperiments(ctx, exps, expIDs)
 	for _, run := range active {
 		if h.daemonCtx.Err() != nil {
 			return errors.Join(retryErr, h.daemonCtx.Err())
+		}
+		if run.Status == domain.RunStatusPreparing || run.Status == domain.RunStatusRunning {
+			if result.reported[run.ID] || h.inflightDispatch[run.ID] != nil {
+				delete(h.missingReports, run.ID)
+				h.clearDiagnostic(run.ID, "run_report_missing")
+			} else if result.node.LastHeartbeatAt == nil || !result.startedAt.Before(*result.node.LastHeartbeatAt) {
+				reason := fmt.Sprintf("node %s instance %q omitted %s run at sequence %d from consecutive probes; inspect the Worker before cancel or mark_lost", node.Name, node.InstanceID, run.Status, run.LastStateSeq)
+				if h.missingReports[run.ID] == reason {
+					retryErr = errors.Join(retryErr, h.diagnose(ctx, run, "run_report_missing", reason))
+				} else {
+					h.clearDiagnostic(run.ID, "run_report_missing")
+				}
+				h.missingReports[run.ID] = reason
+			}
+			continue
 		}
 		if run.Status != domain.RunStatusAssigned || h.inflightDispatch[run.ID] != nil {
 			continue
@@ -296,30 +361,22 @@ func (h *Hub) redispatchMissingRunsLocked(ctx context.Context, node domain.Node,
 		if result.startedAt.Sub(lastAttempt) < h.cfg.ProbeTimeout {
 			continue
 		}
-		if node.Mode == domain.NodeModeLocal && len(run.DatasetManifests) > 0 {
-			h.reconcileMu.Unlock()
-			meta, err := h.readRunMetadata(ctx, run, domain.Plan{}, nil, false)
-			ok := false
-			if err == nil {
-				ok, err = h.verifyLocalDatasets(ctx, node, run, meta)
-			}
-			h.reconcileMu.Lock()
-			if err != nil {
-				retryErr = errors.Join(retryErr, err)
-				continue
-			}
-			if !ok || h.inflightDispatch[run.ID] != nil || h.registry.current(node.ID) != result.worker || h.dispatchAttempts[run.ID] != attempt {
-				continue
-			}
-			// A newer probe may have reported the run while the hash was read.
-			latest, err := h.store.GetNodeByID(ctx, node.ID)
-			if err != nil {
-				retryErr = errors.Join(retryErr, err)
-				continue
-			}
-			if !sameWorkerEndpoint(latest, node) || latest.InstanceID != node.InstanceID || latest.LastHeartbeatAt != nil && latest.LastHeartbeatAt.After(result.probedAt) {
-				continue
-			}
+		// Rebuild and upload before the last local manifest check. The
+		// assignment owns its GPUs, so replay rechecks identity and ownership
+		// without applying the admission limits for a new reservation.
+		h.reconcileMu.Unlock()
+		spec, ready, prepErr := h.prepareReplay(ctx, result.worker, node, run, specs, exps)
+		h.reconcileMu.Lock()
+		if h.inflightDispatch[run.ID] != nil || h.registry.current(node.ID) != result.worker || h.dispatchAttempts[run.ID] != attempt {
+			continue
+		}
+		latest, err := h.store.GetNodeByID(ctx, node.ID)
+		if err != nil {
+			retryErr = errors.Join(retryErr, err)
+			continue
+		}
+		if latest.InstanceID != node.InstanceID || !h.admitNodeProbeLocked(latest, result, true) {
+			continue
 		}
 		current, err := h.store.GetRunByID(ctx, run.ID)
 		if err != nil {
@@ -339,8 +396,26 @@ func (h *Hub) redispatchMissingRunsLocked(ctx context.Context, node domain.Node,
 				continue
 			}
 		}
-		spec, err := h.rebuildDispatchSpec(ctx, current, node)
-		if err == nil {
+		if prepErr == nil && !ready {
+			continue
+		}
+		var cached *prepareBackoffError
+		if prepErr != nil && !errors.As(prepErr, &cached) {
+			attempt.lastAttempt = h.cfg.Clock()
+			if h.recordDispatchResultLocked(current.ID, attempt, true, prepErr) {
+				_, err = h.failRejectedRunLocked(ctx, current, prepErr)
+				retryErr = errors.Join(retryErr, err)
+				continue
+			}
+		}
+		err = prepErr
+		if err == nil && !h.supportsSpec(node, result.worker, spec) {
+			err = fmt.Errorf("%w: worker %s has no version for remote asset fields", domain.ErrPrecondition, node.Name)
+		}
+		if err != nil {
+			retryErr = errors.Join(retryErr, h.diagnose(ctx, current, "run_dispatch_blocked", err.Error()))
+		} else {
+			h.clearDiagnostic(run.ID, "run_dispatch_blocked")
 			_, err = h.dispatchRunLocked(ctx, result.worker, node, current, spec, true)
 		}
 		if err != nil {
@@ -363,10 +438,12 @@ func (h *Hub) reconcileInlineProbeLocked(ctx context.Context, result nodeProbeRe
 	if err != nil {
 		return node, err
 	}
+	specs := make(planSpecs)
+	h.preloadSpecs(ctx, active, specs, false)
 	err = errors.Join(err, h.updateDetachedLocked(ctx, node.ID, active, false))
 	allocations := gpuAllocations(result.probe.GPUs, active)
 	for _, report := range result.probe.Runs {
-		terminal, reportErr := h.observeRunLocked(ctx, node, result.probe, report, allocations)
+		terminal, reportErr := h.observeRunLocked(ctx, node, result.probe, report, allocations, specs)
 		if terminal && !h.collector.isCollecting(report.RunID) {
 			if node.Mode.IsRemote() || h.polling.Load() {
 				h.kick(node.ID)
@@ -388,8 +465,9 @@ func (h *Hub) reconcileInlineProbeLocked(ctx context.Context, result nodeProbeRe
 	return node, err
 }
 
-func (h *Hub) setWorkerProbe(ctx context.Context, node domain.Node, worker *workerConnection, probe transport.WorkerProbe) {
-	if !h.registry.recordProbe(node.ID, worker, probe, h.cfg.Version) {
+func (h *Hub) emitProbeSkewLocked(ctx context.Context, result nodeProbeResult) {
+	node, probe := result.node, result.probe
+	if !h.registry.reserveSkew(node.ID, result.worker, result.probeSeq, probe.Version, h.cfg.Version) {
 		return
 	}
 	version := probe.Version
@@ -414,6 +492,8 @@ func (h *Hub) applyNodeProbeLocked(ctx context.Context, result nodeProbeResult) 
 		return node, ctx.Err()
 	}
 	if result.err != nil {
+		h.nodeProbeSeq[node.ID] = result.probeSeq
+		h.registry.evictUnlessNewer(node, result.worker, false, result.probeSeq)
 		firstFail, failing := h.firstFailAt[node.ID]
 		if !failing {
 			firstFail = result.probedAt
@@ -426,20 +506,19 @@ func (h *Hub) applyNodeProbeLocked(ctx context.Context, result nodeProbeResult) 
 		if result.probedAt.Sub(since) < h.cfg.DisconnectTimeout {
 			return node, nil
 		}
-		h.dropWorker(node, result.worker)
+		h.registry.evictUnlessNewer(node, result.worker, true, result.probeSeq)
 		var offlineErr error
 		if node.Status != domain.NodeStatusOffline && node.Status != domain.NodeStatusDraining {
 			if err := h.store.SetNodeStatus(ctx, node.ID, domain.NodeStatusOffline); err != nil {
 				return node, err
 			}
 			node.Status = domain.NodeStatusOffline
+			slog.Info("node offline", "node_id", node.ID, "node", node.Name, "error", result.err)
 			offlineErr = h.event(ctx, "node_offline", node.ID, domain.Run{})
 		}
 		return node, errors.Join(offlineErr, h.setDetachedLocked(ctx, node.ID, true))
 	}
 
-	delete(h.firstFailAt, node.ID)
-	h.setWorkerProbe(ctx, node, result.worker, probe)
 	gpus, err := json.Marshal(probe.GPUs)
 	if err != nil {
 		return domain.Node{}, err
@@ -459,6 +538,12 @@ func (h *Hub) applyNodeProbeLocked(ctx context.Context, result nodeProbeResult) 
 	updated, err := h.store.UpdateNodeProbe(ctx, node.ID, probe.NodeInstanceID, status, gpus, host, cache, result.probedAt)
 	if err != nil {
 		return updated, err
+	}
+	delete(h.firstFailAt, node.ID)
+	h.nodeProbeSeq[node.ID] = max(h.nodeProbeSeq[node.ID], result.probeSeq)
+	h.emitProbeSkewLocked(ctx, result)
+	if updated.Status == domain.NodeStatusOnline && node.Status != updated.Status {
+		slog.Info("node online", "node_id", node.ID, "node", node.Name)
 	}
 	return updated, nil
 }
@@ -496,14 +581,27 @@ func (h *Hub) updateDetachedLocked(ctx context.Context, nodeID string, runs []do
 	return updateErr
 }
 
+// A blocked run is terminal, but does not confirm workload exit. A Worker
+// reports lost only after both the shim and workload are gone.
+func workerConfirmedExit(status domain.RunStatus) bool {
+	switch status {
+	case domain.RunStatusSucceeded, domain.RunStatusFailed, domain.RunStatusCancelled, domain.RunStatusLost:
+		return true
+	}
+	return false
+}
+
 // observeRunLocked requires h.reconcileMu.Lock.
-func (h *Hub) observeRunLocked(ctx context.Context, node domain.Node, probe transport.WorkerProbe, report transport.WorkerRunReport, allocations map[string]scheduler.GPUAllocation) (bool, error) {
+func (h *Hub) observeRunLocked(ctx context.Context, node domain.Node, probe transport.WorkerProbe, report transport.WorkerRunReport, allocations map[string]scheduler.GPUAllocation, specs planSpecs) (bool, error) {
 	run, err := h.store.GetRunByID(ctx, report.RunID)
 	if errors.Is(err, domain.ErrNotFound) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
+	}
+	if run.NodeID == node.ID && run.Status == domain.RunStatusLost && report.StateSeq >= run.LastStateSeq && workerConfirmedExit(report.Status) {
+		return false, h.releaseLostLocked(ctx, run, false, string(report.Status))
 	}
 	if run.NodeID != node.ID || run.Status.IsTerminal() || report.StateSeq < run.LastStateSeq {
 		return false, nil
@@ -512,7 +610,7 @@ func (h *Hub) observeRunLocked(ctx context.Context, node domain.Node, probe tran
 		return false, fmt.Errorf("%w: unknown worker run status %q", domain.ErrInvalidArgument, report.Status)
 	}
 
-	if err := h.reconcileHealthLocked(ctx, run, probe, report, allocations); err != nil {
+	if err := h.reconcileHealthLocked(ctx, run, probe, report, allocations, specs); err != nil {
 		return false, err
 	}
 	if report.Status.IsTerminal() {
@@ -534,11 +632,27 @@ func (h *Hub) finishRunLocked(ctx context.Context, node domain.Node, report tran
 	}
 	outputs, metrics, err := h.indexRunOutputs(node, report, collected)
 	if err != nil {
-		return err
+		return errors.Join(err, h.diagnose(ctx, run, "run_collection_failed", err.Error()))
 	}
-	payload, err := json.Marshal(map[string]string{"node_id": node.ID})
+	details := map[string]string{"node_id": node.ID}
+	var warnings []string
+	if report.OutputWarning != "" {
+		details["output_warning"] = report.OutputWarning
+		warnings = mergeRunWarnings(run.Warnings, []string{report.OutputWarning})
+	}
+	payload, err := json.Marshal(details)
 	if err != nil {
 		return err
+	}
+	if report.FailureReason == "" {
+		switch {
+		case run.FailureReason != "":
+			report.FailureReason = run.FailureReason
+		case report.TermSignal != "":
+			report.FailureReason = "terminated by " + report.TermSignal
+		case report.ExitCode != nil && *report.ExitCode != 0:
+			report.FailureReason = fmt.Sprintf("exit code %d", *report.ExitCode)
+		}
 	}
 	result, err := h.store.PublishRunOutputs(ctx, store.PublishRunOutputsParams{
 		RunID: run.ID, Outputs: outputs,
@@ -546,11 +660,23 @@ func (h *Hub) finishRunLocked(ctx context.Context, node domain.Node, report tran
 		State: &store.UpdateRunStateParams{
 			RunID: run.ID, Status: report.Status, StateSeq: report.StateSeq, StartedAt: report.StartTime,
 			EndedAt: report.EndedAt, ExitCode: report.ExitCode, TermSignal: report.TermSignal,
-			FailureReason: report.FailureReason, Metrics: metrics,
+			FailureReason: report.FailureReason, Metrics: metrics, Warnings: warnings,
 		},
 	})
-	if err == nil && result.Applied {
-		delete(h.dispatchAttempts, run.ID)
+	if err != nil {
+		// Diagnose deterministic conflicts immediately. A single transient
+		// rollback must not wake waiters, but repeated failures need visibility.
+		reason := "publish run outputs: " + err.Error()
+		cause := diagnosticCause(reason)
+		repeated := h.publishFailures[run.ID] == cause
+		h.publishFailures[run.ID] = cause
+		if repeated || errors.Is(err, domain.ErrInvalidArgument) || errors.Is(err, domain.ErrConflict) || errors.Is(err, domain.ErrPrecondition) {
+			return errors.Join(err, h.diagnose(ctx, run, "run_collection_failed", reason))
+		}
+		return err
+	}
+	if result.Applied {
+		h.forgetTerminalRunLocked(run.ID)
 		h.dirtyPlans = true
 		h.notifyEvents(run)
 	}
@@ -558,10 +684,15 @@ func (h *Hub) finishRunLocked(ctx context.Context, node domain.Node, report tran
 }
 
 // reconcileHealthLocked requires h.reconcileMu.Lock.
-func (h *Hub) reconcileHealthLocked(ctx context.Context, run domain.Run, probe transport.WorkerProbe, report transport.WorkerRunReport, allocations map[string]scheduler.GPUAllocation) error {
-	meta, err := h.runMetadata(ctx, run, domain.Plan{})
+func (h *Hub) reconcileHealthLocked(ctx context.Context, run domain.Run, probe transport.WorkerProbe, report transport.WorkerRunReport, allocations map[string]scheduler.GPUAllocation, specs planSpecs) error {
+	meta, err := h.runMetadataForPass(ctx, run, domain.Plan{}, specs)
 	if err != nil {
-		return err
+		if !report.Status.IsTerminal() {
+			return err
+		}
+		// Dispatch inputs are optional for health on a completed workload.
+		slog.Warn("using ledger GPU count for terminal health check", "run", run.ID, "error", err)
+		meta = runMetadata{GPUsRequired: len(run.GPUIDs)}
 	}
 	var allUtils, unsharedUtils []int
 	for _, gpu := range probe.GPUs {
@@ -659,24 +790,30 @@ func (h *Hub) applyWorkerReplyLocked(ctx context.Context, node domain.Node, work
 	}
 	// Dispatch and Cancel replies omit output paths and exit metadata.
 	probeCtx, cancel := context.WithTimeout(ctx, h.cfg.ProbeTimeout)
-	// Probe outside the lock. After relocking, evict on error or let setWorkerProbe
-	// check connection identity. Only a matching terminal report at least as new
+	// Probe outside the lock. Recheck sequence and connection before using
+	// the reply. Only a matching terminal report at least as new
 	// as the reply reaches observeRunLocked for ownership, status and sequence checks.
+	seq := h.probeSeq.Add(1)
 	h.reconcileMu.Unlock()
 	probe, probeErr := worker.Probe(probeCtx)
+	result := nodeProbeResult{node: node, worker: worker, probe: probe, probeSeq: seq, probedAt: h.cfg.Clock(), err: probeErr}
 	cancel()
 	h.reconcileMu.Lock()
 	if ctx.Err() != nil {
 		return current, ctx.Err()
 	}
+	if !h.admitNodeProbeLocked(node, result, false) || h.registry.current(node.ID) != worker {
+		return current, nil
+	}
 	if probeErr != nil {
-		h.registry.evict(node, worker, false)
+		h.registry.evictUnlessNewer(node, worker, false, seq)
 		return current, ctx.Err()
 	}
-	h.setWorkerProbe(ctx, node, worker, probe)
+	h.registry.setWorkerProbe(worker, seq, probe)
+	h.emitProbeSkewLocked(ctx, result)
 	for _, report := range probe.Runs {
 		if report.RunID == params.RunID && report.Status.IsTerminal() && report.StateSeq >= params.StateSeq {
-			terminal, err := h.observeRunLocked(ctx, node, probe, report, nil)
+			terminal, err := h.observeRunLocked(ctx, node, probe, report, nil, nil)
 			if err != nil || !terminal {
 				return current, err
 			}
@@ -690,7 +827,7 @@ func (h *Hub) applyWorkerReplyLocked(ctx context.Context, node domain.Node, work
 				return current, ctx.Err()
 			}
 			if err != nil {
-				return current, err
+				return current, errors.Join(err, h.diagnoseFetch(ctx, current, err))
 			}
 			if err := h.finishRunLocked(ctx, node, report, collected); err != nil {
 				return current, err
@@ -734,7 +871,9 @@ func (h *Hub) applyRunStateLocked(ctx context.Context, nodeID string, params sto
 		return current, nil
 	}
 	if err == nil && applied {
-		if current.Status != domain.RunStatusAssigned {
+		if current.Status.IsTerminal() {
+			h.forgetTerminalRunLocked(current.ID)
+		} else if current.Status != domain.RunStatusAssigned {
 			delete(h.dispatchAttempts, current.ID)
 		}
 	}
@@ -772,6 +911,109 @@ func (h *Hub) assetEvent(ctx context.Context, eventType string, run domain.Run, 
 	return h.appendEvent(ctx, eventType, run, data)
 }
 
+type diagnosticKey struct{ runID, kind string }
+
+type runDiagnostic struct {
+	cause  string // stable across retry attempts
+	reason string // unmodified message from the first failed attempt
+}
+
+// Staging uses a ULID for collection and decimal CreateTemp/MkdirTemp
+// suffixes elsewhere. Keep the operation, filename prefix and error details.
+var collectionTemp = regexp.MustCompile(`\.collect-[0-9A-HJKMNP-TV-Z]{26}\b`)
+var stagingTemp = regexp.MustCompile(`(\.(?:upstream|perilea-stage|blob|hub-json)-|files-from-|[/\\]tmp[/\\])[0-9]{1,10}\b`)
+
+// For other CreateTemp patterns, match a long decimal suffix on a path
+// component without collapsing ordinary short indices such as epoch-2.
+var genericTemp = regexp.MustCompile(`([/\\][\w.-]*[[:alpha:]_.-]|(?:^|[\s"'])[\w.-]+[-_.])[0-9]{6,10}\b`)
+
+func diagnosticCause(reason string) string {
+	reason = collectionTemp.ReplaceAllString(reason, ".collect-<id>")
+	reason = stagingTemp.ReplaceAllString(reason, "$1<id>")
+	return genericTemp.ReplaceAllString(reason, "$1<id>")
+}
+
+// errgroup reports whichever concurrent file failed first. Normalize the
+// requested filename and volatile staging suffix so alternating files with the
+// same fault collapse to one cause while a genuinely new fault still emits.
+type outputBatchError struct {
+	err   error
+	cause string
+}
+
+func (e *outputBatchError) Error() string { return e.err.Error() }
+func (e *outputBatchError) Unwrap() error { return e.err }
+
+func batchFetchError(err error, remote, local string) error {
+	cause := diagnosticCause(err.Error())
+	if remote != "" {
+		cause = strings.ReplaceAll(cause, remote, "<file>")
+	}
+	if local != "" && local != remote {
+		cause = strings.ReplaceAll(cause, local, "<file>")
+	}
+	return &outputBatchError{err: err, cause: cause}
+}
+
+func (h *Hub) diagnoseFetch(ctx context.Context, run domain.Run, err error) error {
+	var batch *outputBatchError
+	if errors.As(err, &batch) {
+		return h.recordDiagnostic(ctx, run, "run_collection_failed", runDiagnostic{cause: batch.cause, reason: err.Error()})
+	}
+	return h.diagnose(ctx, run, "run_collection_failed", err.Error())
+}
+
+func (h *Hub) diagnose(ctx context.Context, run domain.Run, kind, reason string) error {
+	return h.recordDiagnostic(ctx, run, kind, runDiagnostic{cause: diagnosticCause(reason), reason: reason})
+}
+
+// Publish once per persistent cause. A failed event append remains retryable.
+func (h *Hub) recordDiagnostic(ctx context.Context, run domain.Run, kind string, diagnostic runDiagnostic) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	key := diagnosticKey{run.ID, kind}
+	h.diagnosticMu.Lock()
+	defer h.diagnosticMu.Unlock()
+	if previous, ok := h.diagnostics[key]; ok && previous.cause == diagnostic.cause {
+		return nil
+	}
+	payload, _ := json.Marshal(map[string]string{"node_id": run.NodeID, "reason": diagnostic.reason})
+	if err := h.appendEvent(ctx, kind, run, payload); err != nil {
+		return err
+	}
+	h.diagnostics[key] = diagnostic
+	return nil
+}
+
+func (h *Hub) clearDiagnostic(id, kind string) {
+	h.diagnosticMu.Lock()
+	delete(h.diagnostics, diagnosticKey{id, kind})
+	h.diagnosticMu.Unlock()
+}
+
+// Terminal transitions, including operator loss, release only volatile
+// bookkeeping. Keep the on-disk retry inputs and ledger reservations.
+func (h *Hub) forgetTerminalRunLocked(id string) {
+	delete(h.dispatchAttempts, id)
+	h.metadata.mu.Lock()
+	delete(h.metadata.byID, id)
+	h.metadata.mu.Unlock()
+	h.capacityMu.Lock()
+	delete(h.capacityReasons, id)
+	h.capacityMu.Unlock()
+	h.prep.mu.Lock()
+	for _, failure := range h.prep.failures {
+		delete(failure.blocked, id)
+	}
+	h.prep.mu.Unlock()
+	delete(h.missingReports, id)
+	delete(h.publishFailures, id)
+	for _, kind := range []string{"run_dispatch_blocked", "run_collection_failed", "run_report_missing"} {
+		h.clearDiagnostic(id, kind)
+	}
+}
+
 func (h *Hub) appendEvent(ctx context.Context, eventType string, run domain.Run, payload json.RawMessage) error {
 	_, err := h.store.AppendEvent(ctx, domain.Event{
 		TS: h.cfg.Clock(), ExperimentID: run.ExperimentID, PlanID: run.CreatedByPlanID,
@@ -781,6 +1023,15 @@ func (h *Hub) appendEvent(ctx context.Context, eventType string, run domain.Run,
 		h.notifyEvents(run)
 	}
 	return err
+}
+
+func collectedResultPath(rel string) string {
+	first, _, _ := strings.Cut(rel, "/")
+	switch first {
+	case "output.log", "state.json", "exit.json", "dispatch_meta.json", "out", "upstream_manifest.json":
+		return "out/" + rel
+	}
+	return rel
 }
 
 type collectedFile struct {
@@ -826,12 +1077,7 @@ func (h *Hub) fetchRunOutputs(ctx context.Context, node domain.Node, report tran
 			continue
 		}
 		seen[rel] = true
-		remote, local := "out/"+rel, rel
-		switch strings.SplitN(rel, "/", 2)[0] {
-		case "output.log", "state.json", "exit.json", "out", "upstream_manifest.json":
-			local = remote
-		}
-		requests = append(requests, outputRequest{remote: remote, local: local, index: true, required: true})
+		requests = append(requests, outputRequest{remote: "out/" + rel, local: collectedResultPath(rel), index: true, required: true})
 	}
 	for _, name := range []string{"state.json", "exit.json"} {
 		requests = append(requests, outputRequest{remote: name, local: name})
@@ -862,14 +1108,14 @@ func (h *Hub) fetchRunOutputs(ctx context.Context, node domain.Node, report tran
 			if err != nil {
 				optionalMissing := !req.required && (errors.Is(err, domain.ErrNotFound) || req.optionalMeta && (errors.Is(err, domain.ErrInvalidArgument) || errors.Is(err, os.ErrPermission)))
 				if fetchFailed(err) || strict && !optionalMissing {
-					return err
+					return batchFetchError(err, req.remote, req.local)
 				}
 				return nil
 			}
 			if req.remote == "output.log" && file.temp != "" {
 				if err := root.Rename(file.temp, file.name); err != nil {
 					_ = root.Remove(file.temp)
-					return err
+					return batchFetchError(err, req.remote, req.local)
 				}
 				file.temp = ""
 			}
@@ -1084,9 +1330,4 @@ func (h *Hub) runOutput(node domain.Node, runID, name, remote, digest string, si
 		})
 	}
 	return output
-}
-
-func (h *Hub) indexArtifact(ctx context.Context, node domain.Node, runID, name, remote, digest string, size int64, local string) error {
-	_, err := h.store.PublishRunOutputs(ctx, store.PublishRunOutputsParams{RunID: runID, Outputs: []store.RunOutput{h.runOutput(node, runID, name, remote, digest, size, local)}})
-	return err
 }

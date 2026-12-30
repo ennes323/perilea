@@ -24,6 +24,14 @@ func hasArms(plan domain.Plan) bool {
 	return json.Unmarshal(plan.Spec, &spec) == nil && len(spec.Arms) > 0
 }
 
+// isScratchPlan reports whether a plan is an isolated scratch DAG rehearsal.
+func isScratchPlan(plan domain.Plan) bool {
+	var spec struct {
+		Scratch bool `json:"hub_scratch"`
+	}
+	return json.Unmarshal(plan.Spec, &spec) == nil && spec.Scratch
+}
+
 func writeSource(out io.Writer, worktree, commit string, dirty *bool) {
 	if worktree != "" {
 		fmt.Fprintf(out, "source_worktree: %s\n", worktree)

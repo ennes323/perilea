@@ -2,8 +2,10 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
+	"time"
 )
 
 const schemaVersion = 3
@@ -13,14 +15,14 @@ func (s *Store) migrate(ctx context.Context) error {
 	if current, err := s.schemaCurrent(ctx); err != nil || current {
 		return err
 	}
-	return s.WriteTx(ctx, func(tx *Tx) error {
+	return s.writeTx(ctx, true, func(tx *Tx) error {
 		var version int
 		if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 			return err
 		}
 		var steps []string
 		switch version {
-		case schemaVersion:
+		case schemaVersion, featureVersion:
 		case 0:
 			steps = []string{schemaV1, migrationV2, migrationV3}
 		case 1:
@@ -61,7 +63,16 @@ func (s *Store) schemaCurrent(ctx context.Context) (bool, error) {
 	err = s.writer.QueryRowContext(ctx, `SELECT user_version,
 		(SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN (SELECT value FROM json_each(?)))
 		FROM pragma_user_version`, string(list)).Scan(&version, &indexes)
-	return version == schemaVersion && indexes == len(secondaryIndexes), err
+	if err != nil {
+		return false, err
+	}
+	if version == featureVersion {
+		if err := checkRequiredFeatures(ctx, s.writer); err != nil {
+			return false, err
+		}
+		s.hasV4.Store(true)
+	}
+	return (version == schemaVersion || version == featureVersion) && indexes == len(secondaryIndexes), nil
 }
 
 // secondaryIndexes change no stored data, so they are added without a schema version change
@@ -74,6 +85,7 @@ var secondaryIndexes = []struct{ name, on string }{
 	{"idx_events_experiment_seq", "events(experiment_id, seq) WHERE experiment_id IS NOT NULL"},
 	{"idx_events_run_seq", "events(run_id, seq) WHERE run_id IS NOT NULL"},
 	{"idx_events_conclusions", "events(experiment_id, seq) WHERE type = 'conclusion_recorded'"},
+	{"idx_events_conclusion_request", "events(json_extract(payload_json, '$.client_request_id')) WHERE type = 'conclusion_recorded'"},
 	{"idx_artifact_loc_path", "artifact_locations(location_kind, node_id, abs_path) WHERE state IN ('present', 'deleting')"},
 	{"idx_artifact_loc_node_state", "artifact_locations(node_id, state)"},
 	{"idx_artifact_loc_state", "artifact_locations(state, id)"},
@@ -312,3 +324,112 @@ CREATE TABLE events (
 );
 CREATE INDEX idx_events_plan_seq ON events(plan_id, seq);
 `
+
+const (
+	featureVersion           = 4
+	FeatureHubExternalInputs = "hub_external_inputs"
+	FeatureArmStepResources  = "arm_step_resources"
+	FeatureScratchDAGPlans   = "scratch_dag_plans"
+)
+
+func knownFeature(name string) bool {
+	switch name {
+	case FeatureHubExternalInputs, FeatureArmStepResources, FeatureScratchDAGPlans:
+		return true
+	}
+	return false
+}
+
+func checkRequiredFeatures(ctx context.Context, q rowsQuerier) error {
+	rows, err := q.QueryContext(ctx, "SELECT feature FROM ledger_features")
+	if err != nil {
+		return fmt.Errorf("read required ledger_features: %w", err)
+	}
+	defer rows.Close()
+	found := false
+	for rows.Next() {
+		var feature string
+		if err := rows.Scan(&feature); err != nil {
+			return err
+		}
+		if !knownFeature(feature) {
+			return fmt.Errorf("unknown required ledger feature %q; upgrade the Hub", feature)
+		}
+		found = true
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("v4 ledger missing required features")
+	}
+	return nil
+}
+
+// Check in the transaction that consumes the result. A second process may
+// have enabled a feature since Open, even on an already-v4 ledger.
+func checkedVersion(ctx context.Context, q sqlQuerier, migrating bool) (int, error) {
+	var v int
+	if err := q.QueryRowContext(ctx, "PRAGMA user_version").Scan(&v); err != nil {
+		return 0, err
+	}
+	if v == featureVersion {
+		return v, checkRequiredFeatures(ctx, q)
+	}
+	if v != schemaVersion && !(migrating && v >= 0 && v < schemaVersion) {
+		return 0, fmt.Errorf("unsupported schema version %d (want 3 or 4)", v)
+	}
+	return v, nil
+}
+
+// EnsureV4Feature installs the downgrade fence in the same transaction as the feature.
+func (tx *Tx) EnsureV4Feature(ctx context.Context, feature string) error {
+	if !knownFeature(feature) {
+		return fmt.Errorf("unknown ledger feature %q", feature)
+	}
+	if !tx.hasV4 {
+		if _, err := tx.ExecContext(ctx, `
+CREATE TABLE IF NOT EXISTS ledger_features (
+  feature TEXT PRIMARY KEY NOT NULL,
+  enabled_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS plan_external_inputs (
+  plan_id TEXT NOT NULL REFERENCES plans(id),
+  step_name TEXT NOT NULL,
+  artifact_id TEXT NOT NULL REFERENCES artifacts(id),
+  PRIMARY KEY (plan_id, step_name, artifact_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_plan_external_inputs_artifact ON plan_external_inputs(artifact_id);
+ `); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO ledger_features(feature,enabled_at) VALUES (?,?)", feature, formatTime(time.Now())); err != nil {
+		return err
+	}
+	if !tx.hasV4 {
+		if _, err := tx.ExecContext(ctx, "PRAGMA user_version = 4"); err != nil {
+			return err
+		}
+		tx.hasV4 = true
+	}
+	return nil
+}
+
+// readLedger pins the feature check and the dependent read to one WAL snapshot.
+func readLedger[T any](ctx context.Context, s *Store, read func(*sql.Tx, bool) (T, error)) (T, error) {
+	var zero T
+	tx, err := s.reader.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return zero, err
+	}
+	defer tx.Rollback()
+	v, err := checkedVersion(ctx, tx, false)
+	if err != nil {
+		return zero, err
+	}
+	if v == featureVersion {
+		s.hasV4.Store(true)
+	}
+	return read(tx, v == featureVersion)
+}

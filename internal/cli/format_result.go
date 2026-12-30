@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 
 	"github.com/ennes323/perilea/internal/domain"
@@ -40,6 +41,31 @@ func (c *hubCLI) printResult(out io.Writer, result any) error {
 			fmt.Fprintln(&text, strings.TrimRight(value.Snapshot.DiffStat, "\n"))
 		}
 		writeSource(&text, value.SourceWorktree, value.SourceCommit, value.Dirty)
+	case transport.LedgerListResponse:
+		if len(value.Items) == 0 {
+			fmt.Fprintln(&text, "No entries")
+		}
+		for _, item := range value.Items {
+			fmt.Fprint(&text, item.ID)
+			for _, field := range []struct{ key, value string }{
+				{"name", cmp.Or(item.CurrentName, item.Name)}, {"experiment", item.ExperimentID}, {"status", item.Status},
+				{"scope", string(item.Scope)}, {"step", item.StepName}, {"variant", item.VariantID}, {"plan", item.CreatedByPlanID},
+			} {
+				if field.value != "" {
+					fmt.Fprintf(&text, "\t%s=%s", field.key, field.value)
+				}
+			}
+			if item.Revision != 0 {
+				fmt.Fprintf(&text, "\trevision=%d", item.Revision)
+			}
+			if item.ArchivedAt != nil {
+				fmt.Fprint(&text, "\tarchived")
+			}
+			fmt.Fprintln(&text)
+		}
+		if value.Truncated {
+			fmt.Fprintln(&text, "Results truncated. Increase --limit or use --limit 0 for all entries.")
+		}
 	case transport.ManageLedgerResponse:
 		kind, initial, current := "experiment", "", ""
 		if exp := value.Experiment; exp != nil {
@@ -98,6 +124,18 @@ func (c *hubCLI) printResult(out io.Writer, result any) error {
 			state = "not closed"
 		}
 		fmt.Fprintf(&text, "%s\t%s/%s\t%s\n", state, ws.ExperimentName, ws.VariantName, ws.Path)
+	case transport.RunOutputsListResponse:
+		writeOutputNotice(&text, value.Source, value.NonEvidence, value.Truncated)
+		slices.Sort(value.Files)
+		for _, path := range value.Files {
+			fmt.Fprintln(&text, path)
+		}
+		for _, warning := range value.Warnings {
+			fmt.Fprintf(&text, "Warning: %s\n", warning)
+		}
+	case transport.RunOutputTailResponse:
+		_, err := io.WriteString(out, value.Content)
+		return err
 	case transport.LogsTailResponse:
 		if len(value.Lines) > 0 {
 			_, err := fmt.Fprintln(out, strings.Join(value.Lines, "\n"))
@@ -108,8 +146,12 @@ func (c *hubCLI) printResult(out io.Writer, result any) error {
 		if value.DryRun {
 			status = "dry-run"
 		}
-		fmt.Fprintf(&text, "%s\t%s\tcreated %d\treused %d\tpending %d\n",
-			value.Plan.ID, status, value.CreatedCount, value.ReusedCount, value.PendingDownstreamCount)
+		scratchTag := ""
+		if isScratchPlan(value.Plan) {
+			scratchTag = "\tscratch"
+		}
+		fmt.Fprintf(&text, "%s\t%s%s\tcreated %d\treused %d\tpending %d\n",
+			value.Plan.ID, status, scratchTag, value.CreatedCount, value.ReusedCount, value.PendingDownstreamCount)
 		for _, warning := range value.Warnings {
 			fmt.Fprintf(&text, "  Warning: %s\n", warning)
 		}
@@ -117,7 +159,12 @@ func (c *hubCLI) printResult(out io.Writer, result any) error {
 			writeDesignVerification(&text, value.DesignVerification, value.CurrentNames, hasArms(value.Plan))
 		}
 	case transport.PlanDetailResponse:
-		fmt.Fprintf(&text, "%s\t%s\n", value.Plan.ID, value.Plan.Status)
+		scratchTag := ""
+		if isScratchPlan(value.Plan) {
+			scratchTag = "\tscratch"
+		}
+		fmt.Fprintf(&text, "%s\t%s%s\n", value.Plan.ID, value.Plan.Status, scratchTag)
+		writeMaxRetries(&text, value.Plan)
 		writeSlots(&text, value.Slots)
 		if value.DesignVerification != nil {
 			writeDesignVerification(&text, value.DesignVerification, value.CurrentNames, hasArms(value.Plan))
@@ -131,9 +178,17 @@ func (c *hubCLI) printResult(out io.Writer, result any) error {
 		}
 	case transport.WaitEventResponse:
 		for _, event := range value.Events {
-			fmt.Fprintf(&text, "%d\t%s\t%s\t%s\n", event.Seq, event.Type, event.PlanID, event.RunID)
+			fmt.Fprintf(&text, "%d\t%s\t%s\t%s", event.Seq, event.Type, event.PlanID, event.RunID)
+			if len(event.Payload) > 0 && string(event.Payload) != "null" {
+				fmt.Fprintf(&text, "\t%s", event.Payload)
+			}
+			fmt.Fprintln(&text)
 		}
-		fmt.Fprintf(&text, "last sequence %d\tterminal %t\n", value.LastSeq, value.Terminal)
+		fmt.Fprintf(&text, "last sequence %d\tterminal %t", value.LastSeq, value.Terminal)
+		if value.HasMore {
+			fmt.Fprint(&text, "\thas_more true")
+		}
+		fmt.Fprintln(&text)
 	case transport.ConcludeResponse:
 		if value.Experiment != nil {
 			fmt.Fprintf(&text, "Experiment %s updated\n", value.Experiment.DisplayName())
@@ -153,6 +208,9 @@ func (c *hubCLI) printResult(out io.Writer, result any) error {
 			writeField(&text, "  ", "Supersedes", record.SupersedesJudgmentID)
 			writeField(&text, "  ", "Evidence status", string(record.EvidenceStatus))
 			writeField(&text, "  ", "Evidence ID", record.EvidenceID)
+			for _, ev := range record.MoreEvidence {
+				writeField(&text, "  ", "Additional evidence", ev.EvidenceID)
+			}
 			for _, pinned := range record.PinnedArtifacts {
 				writeField(&text, "  ", "Pinned", pinned.RunID+":"+pinned.Name)
 			}
@@ -207,6 +265,12 @@ func (c *hubCLI) printResult(out io.Writer, result any) error {
 		}
 	case domain.BriefReport:
 		writeBrief(&text, value)
+	case []transport.CompareBatchItem:
+		for _, item := range value {
+			if err := writeCompare(&text, item.Report); err != nil {
+				return err
+			}
+		}
 	case domain.CompareReport:
 		return writeCompare(out, value)
 	case domain.DiffReport:
@@ -243,4 +307,15 @@ func (c *hubCLI) printResult(out io.Writer, result any) error {
 	}
 	_, err := io.WriteString(out, text.String())
 	return err
+}
+
+func writeOutputNotice(out io.Writer, source string, nonEvidence, truncated bool) {
+	fmt.Fprintf(out, "Source: %s", source)
+	if nonEvidence {
+		fmt.Fprint(out, " (non-evidence)")
+	}
+	if truncated {
+		fmt.Fprint(out, " [truncated]")
+	}
+	fmt.Fprintln(out)
 }

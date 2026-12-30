@@ -18,6 +18,7 @@ type diffTarget struct {
 	revision *int
 	run      *domain.Run
 	variant  *domain.Variant
+	deps     []domain.RunDep
 }
 
 func (s *researchService) Diff(ctx context.Context, req transport.DiffRequest) (domain.DiffReport, error) {
@@ -86,6 +87,13 @@ func (s *researchService) Diff(ctx context.Context, req transport.DiffRequest) (
 		if err != nil {
 			return domain.DiffReport{}, err
 		}
+	}
+	if from.run != nil && to.run != nil {
+		deps, err := s.store.ListRunDepsByRunIDs(ctx, []string{from.run.ID, to.run.ID})
+		if err != nil {
+			return domain.DiffReport{}, err
+		}
+		from.deps, to.deps = deps[from.run.ID], deps[to.run.ID]
 	}
 	config, err := diffConfig(from, to)
 	if err != nil {
@@ -157,6 +165,26 @@ func (s *researchService) resolveDiffTarget(ctx context.Context, experiment, ref
 	return diffTarget{ref: label, commit: commit, treeHash: treeHash, revision: &revision, variant: &variant}, nil
 }
 
+// Order-only edges have no content. Keep their producer IDs in lineage,
+// including multiple parents without an alias.
+func upstreamInputs(deps []domain.RunDep) map[string]string {
+	inputs := map[string]string{}
+	for _, d := range deps {
+		if d.ArtifactSHA256 != "" {
+			inputs[d.Alias] = d.ArtifactSHA256
+		}
+	}
+	return inputs
+}
+
+func upstreamRuns(deps []domain.RunDep) map[string][]string {
+	runs := map[string][]string{}
+	for _, d := range deps {
+		runs[d.Alias] = append(runs[d.Alias], d.DependsOnRunID)
+	}
+	return runs
+}
+
 func diffConfig(from, to diffTarget) ([]domain.ConfigDiffEntry, error) {
 	type field struct {
 		name        string
@@ -174,6 +202,10 @@ func diffConfig(from, to diffTarget) ([]domain.ConfigDiffEntry, error) {
 			{"declared_env_hash", a.DeclaredEnvHash, b.DeclaredEnvHash},
 			{"dataset_manifests", a.DatasetManifests, b.DatasetManifests},
 			{"base_weights", a.BaseWeightsSHA256, b.BaseWeightsSHA256},
+			{"upstream_inputs", upstreamInputs(from.deps), upstreamInputs(to.deps)},
+			{"upstream_runs", upstreamRuns(from.deps), upstreamRuns(to.deps)},
+			{"gpus", len(a.GPUIDs), len(b.GPUIDs)},
+			{"gpu_memory_mib", a.GPUMemoryMiB, b.GPUMemoryMiB},
 			{"variant_revision", a.VariantRevision, b.VariantRevision},
 		}
 	}

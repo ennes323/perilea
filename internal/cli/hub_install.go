@@ -3,11 +3,9 @@ package cli
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -85,12 +83,16 @@ func writeHubInstall(out io.Writer, r HubInstallResult) error {
 }
 
 func installHub(ctx context.Context, opts HubInstallOptions, pathEnv string) (HubInstallResult, error) {
+	return installHubUnit(ctx, opts, pathEnv, true)
+}
+
+func installHubUnit(ctx context.Context, opts HubInstallOptions, pathEnv string, start bool) (HubInstallResult, error) {
 	var r HubInstallResult
 	if installHost.goos != "linux" {
 		return r, fmt.Errorf("hub install supports Linux with systemd --user only; run `perilea hub start` or `perilea up`")
 	}
 	if opts.Home == "" {
-		return r, fmt.Errorf("Hub home is required")
+		return r, invalidArg("Hub home is required")
 	}
 	home, err := filepath.Abs(opts.Home)
 	if err != nil {
@@ -103,75 +105,26 @@ func installHub(ctx context.Context, opts HubInstallOptions, pathEnv string) (Hu
 			return r, err
 		}
 	}
-	binary, err := installHost.executable()
+	binary, err := installBinary()
 	if err != nil {
-		return r, fmt.Errorf("find the perilea binary: %w", err)
-	}
-	if !filepath.IsAbs(binary) {
-		return r, fmt.Errorf("perilea binary path %q is not absolute", binary)
+		return r, err
 	}
 	r.Home, r.Binary, r.Unit = home, binary, hubUnitName
 	r.Path, r.Warnings = installHubPath(pathEnv)
-
-	systemctl, err := exec.LookPath("systemctl")
-	if err != nil {
-		return r, fmt.Errorf("systemctl not found on PATH: this host has no systemd; run `perilea up` or `perilea hub start`")
-	}
-	fragment, err := runInstallCmd(ctx, systemctl, "--user", "show", hubUnitName, "--property=FragmentPath", "--value")
-	if err != nil {
-		return r, fmt.Errorf("systemd user manager is unreachable (check XDG_RUNTIME_DIR and the user bus): %s", fragment)
-	}
-	if err := requireLinger(ctx); err != nil {
-		return r, err
-	}
-	r.Linger = true
 
 	unit, err := hubUnit(binary, opts, r.Path)
 	if err != nil {
 		return r, err
 	}
-	dir, err := userUnitDir()
-	if err != nil {
-		return r, err
-	}
-	r.UnitPath = filepath.Join(dir, hubUnitName)
-	if fragment != "" && fragment != r.UnitPath {
-		return r, fmt.Errorf("refusing to shadow %s already loaded from %s", hubUnitName, fragment)
-	}
-	switch existing, err := os.ReadFile(r.UnitPath); {
-	case err == nil && string(existing) == unit:
-	case err == nil:
-		return r, fmt.Errorf("%s exists and differs from the unit to install; compare it, then run `systemctl --user disable --now %s` and remove it to reinstall", r.UnitPath, hubUnitName)
-	case errors.Is(err, os.ErrNotExist):
-		if err := writeNewFile(r.UnitPath, unit); err != nil {
-			return r, err
-		}
-		r.Changed = true
-		if out, err := runInstallCmd(ctx, systemctl, "--user", "daemon-reload"); err != nil {
-			return r, fmt.Errorf("systemctl --user daemon-reload: %s", out)
-		}
-	default:
+	if err := validateServiceSocket(filepath.Join(home, "hub.sock")); err != nil {
 		return r, err
 	}
 
-	r.Enabled = unitState(ctx, systemctl, hubUnitName, "is-enabled") == "enabled"
-	r.Active = unitState(ctx, systemctl, hubUnitName, "is-active") == "active"
-	if !r.Enabled || !r.Active {
-		if out, err := runInstallCmd(ctx, systemctl, "--user", "enable", "--now", hubUnitName); err != nil {
-			return r, fmt.Errorf("systemctl --user enable --now %s: %s", hubUnitName, out)
-		}
-		r.Enabled = unitState(ctx, systemctl, hubUnitName, "is-enabled") == "enabled"
-		r.Active = unitState(ctx, systemctl, hubUnitName, "is-active") == "active"
-	}
-	if !r.Enabled || !r.Active {
-		return r, fmt.Errorf("%s is not enabled and active after start (enabled=%t, active=%t); read `journalctl --user -u %s`", hubUnitName, r.Enabled, r.Active, hubUnitName)
-	}
-	return r, nil
-}
-
-func unitState(ctx context.Context, systemctl, unitName, query string) string {
-	out, _ := runInstallCmd(ctx, systemctl, "--user", query, unitName)
-	return out
+	svc := systemdService{hubUnitName, "hub", home}
+	state, err := svc.install(ctx, binary, unit, upOptions{DistExplicit: true, DistDir: opts.DistDir}, start)
+	r.UnitPath, r.Changed, r.Linger = state.UnitPath, state.Changed, state.Linger
+	r.Enabled, r.Active = state.Enabled, state.Active
+	return r, err
 }
 
 func installHubPath(pathEnv string) (string, []string) {

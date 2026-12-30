@@ -12,14 +12,11 @@ import (
 	"github.com/ennes323/perilea/internal/domain"
 )
 
-// BuildEvidence freezes a comparison without the mutable latest-revision marker.
-// A report that cannot be represented as JSON has no evidence ID.
-func BuildEvidence(report domain.CompareReport) domain.CompareEvidence {
-	return buildEvidenceV1(report, false)
-}
-
 // buildEvidenceV1 hashes include_archived only when it is set, so other evidence keeps its ID.
 func buildEvidenceV1(report domain.CompareReport, includeArchived bool) domain.CompareEvidence {
+	if len(report.Rows) == 0 {
+		return domain.CompareEvidence{}
+	}
 	data, id, err := canonicalEvidence(report, includeArchived)
 	if err != nil {
 		return domain.CompareEvidence{}
@@ -31,12 +28,6 @@ func buildEvidenceV1(report domain.CompareReport, includeArchived bool) domain.C
 	}
 	evidence.EvidenceID = id
 	return evidence
-}
-
-// ComputeEvidenceID returns BuildEvidence(report).EvidenceID without building the snapshot.
-func ComputeEvidenceID(report domain.CompareReport) (string, error) {
-	_, id, err := canonicalEvidence(report, false)
-	return id, err
 }
 
 // canonicalEvidence returns the hashed bytes of a report's evidence and their ID.
@@ -53,7 +44,9 @@ func canonicalEvidence(report domain.CompareReport, includeArchived bool) ([]byt
 		},
 		MetricNames: sortedStrings(report.MetricNames),
 	}
+	// Keep the original cmp:v1 row sort independent of report order.
 	payload.Rows = evidenceRows(report.Rows)
+	slices.SortFunc(payload.Rows, compareRows)
 	payload.Warnings = evidenceWarnings(report.Warnings)
 	data, err := domain.CanonicalJSON(payload)
 	if err != nil {
@@ -68,7 +61,7 @@ func sortedStrings(ids []string) []string {
 	return out
 }
 
-// evidenceRows freezes report rows without their latest-revision marker, in row identity order.
+// evidenceRows freezes report rows in input order without their latest-revision marker.
 func evidenceRows(rows []domain.CompareRow) []domain.CompareEvidenceRow {
 	out := make([]domain.CompareEvidenceRow, 0, len(rows))
 	for _, r := range rows {
@@ -85,7 +78,6 @@ func evidenceRows(rows []domain.CompareRow) []domain.CompareEvidenceRow {
 			RunIDs: sortedStrings(r.RunIDs), FailedRunIDs: sortedStrings(r.FailedRunIDs), ActiveRunIDs: sortedStrings(r.ActiveRunIDs), Metrics: metrics,
 		})
 	}
-	slices.SortFunc(out, compareRows)
 	return out
 }
 
@@ -99,8 +91,11 @@ func evidenceWarnings(warnings []domain.CompareDriftWarning) []domain.CompareDri
 }
 
 func compareRows(a, b domain.CompareEvidenceRow) int {
-	return compareRowIdentity(a.CohortID, a.ArmName, domain.CanonicalGroupValuesKey(a.GroupValues), a.VariantName, a.Revision, a.StepName, a.VariantID,
-		b.CohortID, b.ArmName, domain.CanonicalGroupValuesKey(b.GroupValues), b.VariantName, b.Revision, b.StepName, b.VariantID)
+	key := func(r domain.CompareEvidenceRow) rowKey {
+		return rowKey{cohortID: r.CohortID, armName: r.ArmName, groupKey: domain.CanonicalGroupValuesKey(r.GroupValues),
+			variantName: r.VariantName, revision: r.Revision, stepName: r.StepName, variantID: r.VariantID}
+	}
+	return compareRowKeys(key(a), key(b))
 }
 
 // v2Payload is the hashed cmp:v2 evidence: CompareEvidence without its evidence_id.
@@ -214,7 +209,8 @@ func evidenceRowLabel(r domain.CompareEvidenceRow) string {
 
 // sameRowSlot matches a row across revisions and code variants by its other identity fields.
 func sameRowSlot(a, b domain.CompareEvidenceRow) bool {
-	return a.CohortID == b.CohortID && a.ArmName == b.ArmName && a.VariantName == b.VariantName && a.StepName == b.StepName &&
+	sameVariant := a.VariantID != "" && a.VariantID == b.VariantID || a.VariantName == b.VariantName
+	return sameVariant && a.CohortID == b.CohortID && a.ArmName == b.ArmName && a.StepName == b.StepName &&
 		domain.CanonicalGroupValuesKey(a.GroupValues) == domain.CanonicalGroupValuesKey(b.GroupValues)
 }
 
@@ -232,10 +228,34 @@ func DiffEvidence(expected, current domain.CompareEvidence) domain.EvidenceChang
 		s.Changes = append(s.Changes, domain.EvidenceChange{Kind: "metric_names_changed", Detail: "metric names changed"})
 	}
 	diffCohorts(&s, expected.Cohorts, current.Cohorts)
-	removed, added := unmatched(expected.Rows, current.Rows, compareRows)
+	// A stale-evidence caller can supply current display names on rows
+	// still in their original canonical order. Match immutable identities
+	// first and use the current label only when rendering a change.
+	key := func(r domain.CompareEvidenceRow) rowKey {
+		k := rowKey{cohortID: r.CohortID, armName: r.ArmName, groupKey: domain.CanonicalGroupValuesKey(r.GroupValues),
+			revision: r.Revision, stepName: r.StepName, variantID: r.VariantID}
+		if r.VariantID == "" {
+			k.variantName = r.VariantName
+		}
+		return k
+	}
+	byKey := make(map[rowKey]int, len(current.Rows))
+	matched := make([]bool, len(current.Rows))
+	for i, r := range current.Rows {
+		byKey[key(r)] = i
+	}
+	var removed, added []domain.CompareEvidenceRow
 	for _, old := range expected.Rows {
-		if i, ok := slices.BinarySearchFunc(current.Rows, old, compareRows); ok {
+		if i, ok := byKey[key(old)]; ok && !matched[i] {
+			matched[i] = true
 			diffRow(&s, old, current.Rows[i])
+		} else {
+			removed = append(removed, old)
+		}
+	}
+	for i, r := range current.Rows {
+		if !matched[i] {
+			added = append(added, r)
 		}
 	}
 	for _, old := range removed {
@@ -251,7 +271,16 @@ func DiffEvidence(expected, current domain.CompareEvidence) domain.EvidenceChang
 		s.Changes = append(s.Changes, rowChange(r, "row_added", "added row "+evidenceRowLabel(r)))
 	}
 	diffObservations(&s, expected.Observations, current.Observations)
-	gone, newWarnings := unmatched(expected.Warnings, current.Warnings, compareWarnings)
+	// Warnings have no variant ID. Restore their merge order on a copy
+	// when the caller has replaced names in an already sorted snapshot.
+	ordered := func(ws []domain.CompareDriftWarning) []domain.CompareDriftWarning {
+		if !slices.IsSortedFunc(ws, compareWarnings) {
+			ws = slices.Clone(ws)
+			slices.SortFunc(ws, compareWarnings)
+		}
+		return ws
+	}
+	gone, newWarnings := unmatched(ordered(expected.Warnings), ordered(current.Warnings), compareWarnings)
 	warnings := func(action string, ws []domain.CompareDriftWarning) {
 		for _, w := range ws {
 			detail := action + " warning " + w.Kind

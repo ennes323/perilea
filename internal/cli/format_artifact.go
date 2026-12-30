@@ -62,7 +62,18 @@ func writeGC(out io.Writer, report domain.GCReport) {
 		if target == "" {
 			target = item.ArtifactID
 		}
-		fmt.Fprintf(out, "%s\t%s\t%s\t%s", item.Action, item.Kind, item.RunID, target)
+		fmt.Fprintf(out, "%s\t%s\t%s\t", item.Action, item.Kind, item.RunID)
+		if item.Kind == "run_outputs" {
+			fmt.Fprintf(out, "node=%s", item.NodeID)
+			switch item.Action {
+			case domain.GCActionDeleted:
+				fmt.Fprintf(out, "\t%d files deleted\t%d bytes reclaimed", item.DeletedFiles, item.SizeBytes)
+			case domain.GCActionWouldDel:
+				fmt.Fprintf(out, "\t%d bytes", item.SizeBytes)
+			}
+		} else {
+			fmt.Fprint(out, target)
+		}
 		if item.GitRef != "" {
 			fmt.Fprintf(out, "\t%s", item.GitRef)
 		}

@@ -1,7 +1,6 @@
 package domain
 
 const (
-	EnvHome             = "PERILEA_HOME"
 	EnvRunID            = "PERILEA_RUN_ID"
 	EnvRunName          = "PERILEA_RUN_NAME"
 	EnvOutputDir        = "PERILEA_OUTPUT_DIR"

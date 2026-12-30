@@ -2,10 +2,17 @@ package domain
 
 import "time"
 
+const MaxConclusionEvidence = 8
+const MaxFrozenEvidenceBytes = 8 << 20
+
 const EventTypeConclusionRecorded = "conclusion_recorded"
 
 // ConclusionRecord is an immutable ledger event payload recording one research judgment.
 type ConclusionRecord struct {
+	MoreEvidence []CompareEvidence `json:"more_evidence,omitempty"`
+	// EvidenceRequestDigest distinguishes ordered multi-evidence retries even when
+	// implicit query defaults differ from the frozen query.
+	EvidenceRequestDigest    string                   `json:"evidence_request_digest,omitempty"`
 	ID                       string                   `json:"id,omitempty"`
 	EventSeq                 int64                    `json:"event_seq,omitempty"`
 	ClientRequestID          string                   `json:"client_request_id,omitempty"`
@@ -37,4 +44,16 @@ type ConclusionRecord struct {
 type PinnedArtifact struct {
 	ArtifactRef
 	SHA256 string `json:"sha256"`
+}
+
+// Snapshots returns the frozen primary and secondary comparisons in request order.
+func (r ConclusionRecord) Snapshots() []*CompareEvidence {
+	var all []*CompareEvidence
+	if r.Evidence != nil {
+		all = append(all, r.Evidence)
+	}
+	for i := range r.MoreEvidence {
+		all = append(all, &r.MoreEvidence[i])
+	}
+	return all
 }

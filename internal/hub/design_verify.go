@@ -42,38 +42,25 @@ func (s *researchService) verifyPlanPreSubmit(ctx context.Context, experimentID 
 	if err != nil {
 		return nil, err
 	}
-	return compare.VerifyPlanPreSubmit(spec, drifts), nil
+	return verifyPreSubmitBudget(spec, drifts)
 }
 
-func (s *researchService) verifyPlanObserved(ctx context.Context, plan domain.Plan, runs []domain.Run) (*domain.PlanDesignVerification, error) {
-	var saved domain.SavedPlanSpec
-	if err := domain.UnmarshalJSONNumbers(plan.Spec, &saved); err != nil {
-		return nil, err
-	}
-	if saved.PlanSpec.Research == nil {
-		return nil, nil
-	}
-	return s.verifyPlanObservedWithSpec(ctx, plan, saved, runs, true, nil, nil)
-}
-
-func (s *researchService) verifyPlanObservedWithSpec(ctx context.Context, plan domain.Plan, saved domain.SavedPlanSpec, runs []domain.Run, loadConfigs bool, allVariants []domain.Variant, cache *briefCache) (*domain.PlanDesignVerification, error) {
+func (s *researchService) verifyPlanObservedWithSpec(ctx context.Context, plan domain.Plan, saved domain.SavedPlanSpec, runs []domain.Run, loadConfigs bool, cache *briefCache) (*domain.PlanDesignVerification, error) {
 	spec := saved.PlanSpec
 	spec.NormalizeMatrix()
 	if spec.Research == nil {
 		return nil, nil
 	}
 	// Archived variants keep the names of historical runs.
-	variants := allVariants
-	if variants == nil {
-		var err error
-		if cache != nil {
-			variants, err = cache.getAllVariants(ctx, s, plan.ExperimentID)
-		} else {
-			variants, err = s.store.ListVariants(ctx, plan.ExperimentID, true)
-		}
-		if err != nil {
-			return nil, err
-		}
+	var variants []domain.Variant
+	var err error
+	if cache != nil {
+		variants, err = cache.getAllVariants(ctx, s, plan.ExperimentID)
+	} else {
+		variants, err = s.store.ListVariants(ctx, plan.ExperimentID, true)
+	}
+	if err != nil {
+		return nil, err
 	}
 	if spec.HasArms() {
 		// Named Arm candidates come from slots, which runs alone do not name. Arm vars always
@@ -89,11 +76,10 @@ func (s *researchService) verifyPlanObservedWithSpec(ctx context.Context, plan d
 		if err != nil {
 			return nil, err
 		}
-		return compare.VerifyPlanObservedObservations(spec, observations, nil, findings, false), nil
+		return verifyArmObservations(spec, observations, findings)
 	}
 	var configs map[string]json.RawMessage
 	if loadConfigs {
-		var err error
 		configs, err = s.loadResolvedConfigs(runs)
 		if err != nil {
 			return nil, err
@@ -142,7 +128,12 @@ func (s *researchService) baselineDriftFindings(ctx context.Context, experimentI
 	return findings, nil
 }
 
-func (s *researchService) planRuns(ctx context.Context, planID string, cache *briefCache) ([]domain.Run, error) {
+func (s *researchService) planRuns(ctx context.Context, planID string, saved domain.SavedPlanSpec, cache *briefCache) ([]domain.Run, error) {
+	// Named Arm verification loads the slot observations itself. A run-only
+	// projection would lose the arm and is never consumed in that branch.
+	if saved.HasArms() {
+		return nil, nil
+	}
 	slots, err := s.store.ListPlanSlots(ctx, planID)
 	if err != nil {
 		return nil, err
@@ -176,18 +167,8 @@ func (s *researchService) planRuns(ctx context.Context, planID string, cache *br
 
 func (s *researchService) loadResolvedConfigs(runs []domain.Run) (map[string]json.RawMessage, error) {
 	configs := make(map[string]json.RawMessage)
-	if err := s.loadResolvedConfigsInto(runs, configs, nil); err != nil {
-		return nil, err
-	}
-	return configs, nil
-}
-
-func (s *researchService) loadResolvedConfigsInto(runs []domain.Run, configs map[string]json.RawMessage, checked map[string]bool) error {
 	for _, run := range runs {
 		if run.Scope != domain.RunScopeMatrix || run.SupersededBy != "" || run.Status != domain.RunStatusSucceeded {
-			continue
-		}
-		if checked != nil && checked[run.ID] {
 			continue
 		}
 		data, err := readRunJSON(s.home, run.ID, "resolved_config.json")
@@ -195,37 +176,27 @@ func (s *researchService) loadResolvedConfigsInto(runs []domain.Run, configs map
 			slog.Warn("ignoring resolved_config.json", "run", run.ID, "error", err)
 		}
 		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, errRunJSONTooLarge) {
-			if checked != nil {
-				checked[run.ID] = true
-			}
 			continue // An unreported config leaves the run unverified.
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
 		configs[run.ID] = data
-		if checked != nil {
-			checked[run.ID] = true
-		}
 	}
-	return nil
+	return configs, nil
 }
 
 // Use the followed judgment's evidence when available, otherwise the latest evidence.
 // When planVariants is non-empty, drift is checked against the variants frozen at plan submission.
-func (s *researchService) planBaselineDrifts(ctx context.Context, experimentID, baseline, followsJudgmentID string, planVariants map[string]domain.Variant) ([]domain.BriefCodeDrift, error) {
-	return s.planBaselineDriftsCached(ctx, experimentID, "", baseline, followsJudgmentID, planVariants, nil)
-}
-
 func (s *researchService) planBaselineDriftsCached(ctx context.Context, experimentID, excludePlanID, baseline, followsJudgmentID string, planVariants map[string]domain.Variant, cache *briefCache) ([]domain.BriefCodeDrift, error) {
 	if baseline == "" {
 		return nil, nil
 	}
-	var evidence *domain.CompareEvidence
+	var evidence []domain.CompareEvidenceRow
 	if followsJudgmentID != "" {
 		if cache != nil {
 			if rec, found := cache.conclusionByID(followsJudgmentID); found {
-				evidence = rec.Evidence
+				evidence = judgmentRows(rec)
 			}
 		} else {
 			rec, found, err := s.store.FindConclusionByID(ctx, experimentID, followsJudgmentID)
@@ -233,7 +204,7 @@ func (s *researchService) planBaselineDriftsCached(ctx context.Context, experime
 				return nil, err
 			}
 			if found {
-				evidence = rec.Evidence
+				evidence = judgmentRows(rec)
 			}
 		}
 	}
@@ -246,7 +217,7 @@ func (s *researchService) planBaselineDriftsCached(ctx context.Context, experime
 				return nil, err
 			}
 			if rec != nil {
-				evidence = rec.Evidence
+				evidence = judgmentRows(*rec)
 			}
 		} else {
 			records, err := s.store.ListConclusions(ctx, experimentID, "")
@@ -254,8 +225,8 @@ func (s *researchService) planBaselineDriftsCached(ctx context.Context, experime
 				return nil, err
 			}
 			for i := len(records) - 1; i >= 0; i-- {
-				if records[i].Evidence != nil && records[i].PlanID != excludePlanID {
-					evidence = records[i].Evidence
+				if records[i].Evidence != nil && !judgmentReferencesPlan(records[i], excludePlanID) {
+					evidence = judgmentRows(records[i])
 					break
 				}
 			}
@@ -278,5 +249,67 @@ func (s *researchService) planBaselineDriftsCached(ctx context.Context, experime
 			}
 		}
 	}
-	return s.computeBriefCodeDriftCached(ctx, evidence, planVariants, baseline, cache), nil
+	return s.computeBriefCodeDriftCached(ctx, evidence, planVariants, baseline, cache)
+}
+
+// The legacy design verifier assumes identical placement across a matrix.
+// Count arm-specific GPU slots once here, passing the finding to the verifier
+// alongside the other plan findings. Keep the original research for evidence.
+func armBudget(spec domain.PlanSpec, findings []domain.DesignFinding) (domain.PlanSpec, []domain.DesignFinding, error) {
+	if !spec.HasArmResources() || spec.Research == nil || spec.Research.ResourceBudget == nil || spec.Research.ResourceBudget.MaxGPURuns <= 0 {
+		return spec, findings, nil
+	}
+	// Admission bounds the entire expanded plan to 10,000 slots.
+	cells := 1
+	for _, axis := range spec.Matrix {
+		cells *= len(axis)
+	}
+	gpu := 0
+	for _, step := range spec.Steps {
+		if step.EffectiveScope() == domain.PlanSlotScopePlan {
+			if step.GPUs > 0 {
+				gpu++
+			}
+			continue
+		}
+		for _, arm := range spec.Arms {
+			effective, err := domain.EffectiveStep(domain.SavedPlanSpec{PlanSpec: spec}, domain.PlanSlot{StepName: step.Name, VariantKey: domain.PlanArmVariantKey(arm.Name)})
+			if err != nil {
+				return spec, nil, err
+			}
+			if effective.GPUs > 0 {
+				gpu += cells
+			}
+		}
+	}
+	research := *spec.Research
+	budget := *research.ResourceBudget
+	if max := budget.MaxGPURuns; gpu > max {
+		findings = append(findings, domain.DesignFinding{Phase: "pre_submit", Kind: domain.DesignFindingResourceBudgetExceeded, Key: "max_gpu_runs", Expected: fmt.Sprint(max), Observed: fmt.Sprint(gpu), Message: fmt.Sprintf("plan requires %d slots exceeding max_gpu_runs of %d", gpu, max)})
+	}
+	budget.MaxGPURuns = 0
+	research.ResourceBudget = &budget
+	spec.Research = &research
+	return spec, findings, nil
+}
+
+func verifyPreSubmitBudget(spec domain.PlanSpec, drifts []domain.BriefCodeDrift) (*domain.PlanDesignVerification, error) {
+	spec, findings, err := armBudget(spec, nil)
+	if err != nil {
+		return nil, err
+	}
+	v := compare.VerifyPlanPreSubmit(spec, drifts)
+	if len(findings) > 0 {
+		v.Findings = append(v.Findings, findings...)
+		v.Status = domain.DesignVerificationMismatch
+	}
+	return v, nil
+}
+
+func verifyArmObservations(spec domain.PlanSpec, observations []compare.Observation, findings []domain.DesignFinding) (*domain.PlanDesignVerification, error) {
+	spec, findings, err := armBudget(spec, findings)
+	if err != nil {
+		return nil, err
+	}
+	return compare.VerifyPlanObservedObservations(spec, observations, nil, findings, false), nil
 }

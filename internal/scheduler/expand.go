@@ -44,7 +44,11 @@ func Expand(planID string, spec domain.PlanSpec, variantIDs map[string]string) (
 	}
 
 	cells := []map[string]any{{}}
-	for _, axis := range slices.Sorted(maps.Keys(spec.Matrix)) {
+	matrix := spec.Matrix
+	if !slices.ContainsFunc(spec.Steps, func(step domain.PlanStepSpec) bool { return step.EffectiveScope() == domain.PlanSlotScopeMatrix }) {
+		matrix = nil // Plan-only DAGs have no matrix slots.
+	}
+	for _, axis := range slices.Sorted(maps.Keys(matrix)) {
 		var nextCells []map[string]any
 		for _, partial := range cells {
 			for _, value := range spec.Matrix[axis] {
@@ -90,8 +94,16 @@ func Expand(planID string, spec domain.PlanSpec, variantIDs map[string]string) (
 					Scope: scope, Status: domain.PlanSlotStatusPending,
 					VariantID: cand.id, VariantKey: cand.key, MatrixKey: matrixKeys[i],
 				}
+				effective := step
+				if spec.HasArms() {
+					var err error
+					effective, err = domain.EffectiveStep(domain.SavedPlanSpec{PlanSpec: spec}, slot)
+					if err != nil {
+						return ExpandResult{}, err
+					}
+				}
 				result.Slots = append(result.Slots, ExpandedSlot{
-					Slot: slot, Step: step, VariantName: cand.name, MatrixVars: maps.Clone(cell),
+					Slot: slot, Step: effective, VariantName: cand.name, MatrixVars: maps.Clone(cell),
 				})
 				slotsByStep[step.Name] = append(slotsByStep[step.Name], slot.ID)
 				key := cellKey{step.Name, cand.key, matrixKeys[i]}
@@ -101,6 +113,17 @@ func Expand(planID string, spec domain.PlanSpec, variantIDs map[string]string) (
 	}
 
 	deps := make(map[domain.PlanSlotDep]struct{})
+	// Normalize once per step so repeated all(step) expressions cannot
+	// multiply the work of expanding the bounded set of edges.
+	after := make(map[string]map[string]bool)
+	for _, step := range spec.Steps {
+		targets := make(map[string]bool)
+		for _, expr := range step.After {
+			name, all, _ := domain.ParseAfterDep(expr)
+			targets[name] = targets[name] || all
+		}
+		after[step.Name] = targets
+	}
 	for _, expanded := range result.Slots {
 		slot := expanded.Slot
 		addDeps := func(step string, allCells bool, alias, artifact string) {
@@ -114,13 +137,13 @@ func Expand(planID string, spec domain.PlanSpec, variantIDs map[string]string) (
 				}] = struct{}{}
 			}
 		}
-		for _, expr := range expanded.Step.After {
-			step, allCells, _ := domain.ParseAfterDep(expr)
+		for step, allCells := range after[slot.StepName] {
 			addDeps(step, allCells, "", "")
 		}
 		for alias, ref := range expanded.Step.Uses {
-			step, artifact, _ := domain.ParseUseRef(ref)
-			addDeps(step, false, alias, artifact)
+			if use, ok := domain.ParseUseRef(ref); ok && use.Kind == domain.UseRefStep {
+				addDeps(use.Step, false, alias, use.Artifact)
+			}
 		}
 	}
 	result.Deps = slices.SortedFunc(maps.Keys(deps), func(a, b domain.PlanSlotDep) int {

@@ -12,8 +12,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/spf13/cobra"
+
+	"github.com/ennes323/perilea/internal/domain"
 )
 
 type SkillFileInfo struct {
@@ -50,7 +53,10 @@ func skillCommand(skillFS fs.FS) *cobra.Command {
 				return fmt.Errorf("bundled skill assets are unavailable")
 			}
 			if cmd.Flags().Changed("dir") && cmd.Flags().Changed("target") {
-				return fmt.Errorf("--dir cannot be combined with --target")
+				return invalidArg("--dir cannot be combined with --target")
+			}
+			if cmd.Flags().Changed("dir") && strings.TrimSpace(dir) == "" {
+				return fmt.Errorf("%w: --dir must be a nonempty path", domain.ErrInvalidArgument)
 			}
 			home, err := skillUserHomeDir()
 			if err != nil {
@@ -145,7 +151,7 @@ func resolveSkillTargets(home string, requested []string, customDir string) ([]s
 		default:
 			spec, ok := byName[name]
 			if !ok {
-				return nil, fmt.Errorf("unknown skill target %q (expected auto, all, antigravity, codex, or agents)", raw)
+				return nil, invalidArg("unknown skill target %q (expected auto, all, antigravity, codex, or agents)", raw)
 			}
 			add(spec)
 		}
@@ -335,10 +341,12 @@ func verifySkillDir(dir string, expected map[string]embeddedSkillFile) error {
 
 func syncSkillDir(destDir string, files []embeddedSkillFile, expected map[string]embeddedSkillFile, dryRun bool) (string, error) {
 	existed := false
+	mode := os.FileMode(0755)
 	if info, err := os.Stat(destDir); err == nil {
 		if !info.IsDir() {
 			return "", fmt.Errorf("destination %q exists and is not a directory", destDir)
 		}
+		mode = info.Mode().Perm()
 		existed = true
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", err
@@ -362,10 +370,14 @@ func syncSkillDir(destDir string, files []embeddedSkillFile, expected map[string
 	}
 
 	var stale []string
+	empty := true
 	if existed {
 		err := filepath.WalkDir(destDir, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
+			}
+			if path != destDir {
+				empty = false
 			}
 			if d.IsDir() {
 				return nil
@@ -396,8 +408,23 @@ func syncSkillDir(destDir string, files []embeddedSkillFile, expected map[string
 		return "would-install", nil
 	}
 
+	// Publish a new skill and its ownership marker together. Interrupted
+	// writes in the sibling directory cannot block a subsequent install.
+	writeDir := destDir
+	if empty {
+		parent := filepath.Dir(destDir)
+		if err := os.MkdirAll(parent, 0755); err != nil {
+			return "", err
+		}
+		stage, err := os.MkdirTemp(parent, ".perilea-skill-*")
+		if err != nil {
+			return "", err
+		}
+		defer os.RemoveAll(stage)
+		writeDir = stage
+	}
 	for _, f := range files {
-		dstPath := filepath.Join(destDir, filepath.FromSlash(f.rel))
+		dstPath := filepath.Join(writeDir, filepath.FromSlash(f.rel))
 		if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
 			return "", err
 		}
@@ -407,6 +434,17 @@ func syncSkillDir(destDir string, files []embeddedSkillFile, expected map[string
 	}
 	for _, p := range stale {
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+	}
+	if empty {
+		// POSIX rename replaces an empty directory atomically, but fails
+		// if a concurrent installer has populated it. os.Rename rejects
+		// existing directories even when empty.
+		if err := os.Chmod(writeDir, mode); err != nil {
+			return "", err
+		}
+		if err := syscall.Rename(writeDir, destDir); err != nil {
 			return "", err
 		}
 	}

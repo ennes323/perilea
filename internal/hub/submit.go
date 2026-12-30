@@ -114,8 +114,8 @@ func (h *Hub) trySubmitRun(ctx context.Context, req transport.SubmitRunRequest) 
 	}
 	artifactNames := make(map[string]bool, len(req.Artifacts))
 	for _, art := range req.Artifacts {
-		if strings.TrimSpace(art.Name) == "" {
-			return domain.Run{}, fmt.Errorf("%w: artifact name is required", domain.ErrInvalidArgument)
+		if err := domain.ValidateArtifactName(art.Name); err != nil {
+			return domain.Run{}, err
 		}
 		if artifactNames[art.Name] {
 			return domain.Run{}, fmt.Errorf("%w: duplicate artifact name %q", domain.ErrInvalidArgument, art.Name)
@@ -198,10 +198,11 @@ func (h *Hub) trySubmitRun(ctx context.Context, req transport.SubmitRunRequest) 
 		}()
 	}
 
-	inputs, err := h.bindRunInputs(ctx, exp.Config)
+	inputs, releaseWeights, err := h.resolveRunInputs(ctx, exp.Config, false)
 	if err != nil {
 		return domain.Run{}, err
 	}
+	defer releaseWeights()
 	env := mergeEnv(exp.Config.Env, req.Env)
 	if err := prepareRunIdentity(&run, variantKey, exp.Config, inputs, req.VenvPath, env, nil); err != nil {
 		return domain.Run{}, err
@@ -246,7 +247,7 @@ func (h *Hub) trySubmitRun(ctx context.Context, req transport.SubmitRunRequest) 
 			published()
 			h.reconcileMu.Unlock()
 		}
-		sources, err = h.runAssetSources(ctx, run, meta, nil)
+		sources, err = h.runAssetSources(ctx, run, meta, nil, passExperiments{exp.ID: exp})
 		if err != nil {
 			return domain.Run{}, err
 		}
@@ -302,7 +303,7 @@ func (h *Hub) trySubmitRun(ctx context.Context, req transport.SubmitRunRequest) 
 				}
 				for _, ds := range meta.Datasets {
 					key := datasetAssetKey(ds.Name, inputs.DatasetManifests[ds.Name])
-					if _, err := h.prepareAsset(ctx, node, key, assetSource{dataset: ds}); err != nil {
+					if _, err := h.prepareAsset(ctx, node, key, assetSource{dataset: ds}, nil); err != nil {
 						if ctx.Err() != nil {
 							return domain.Run{}, ctx.Err()
 						}
@@ -324,6 +325,13 @@ func (h *Hub) trySubmitRun(ctx context.Context, req transport.SubmitRunRequest) 
 		}
 		if (automaticCPU && current.Status != domain.NodeStatusOnline) || current.Status == domain.NodeStatusDraining || current.Status == domain.NodeStatusRetired || !sameWorkerEndpoint(current, node) {
 			return domain.Run{}, fmt.Errorf("%w: target node %s changed during submit", domain.ErrConflict, node.Name)
+		}
+		if automaticCPU {
+			eligible, err := livePlacement(current, node, meta, false)
+			if err != nil {
+				return domain.Run{}, err
+			}
+			queued = !eligible || worker != h.registry.current(current.ID) || node.InstanceID != current.InstanceID
 		}
 		node = current
 	}
@@ -365,6 +373,7 @@ func (h *Hub) trySubmitRun(ctx context.Context, req transport.SubmitRunRequest) 
 			return run, errors.Join(scheduleErr, h.daemonCtx.Err())
 		}
 		current, err := h.store.GetRunByID(context.WithoutCancel(ctx), run.ID)
+		scheduleErr = submissionErrors(scheduleErr, "", []domain.Run{run}, &current.Warnings)
 		return current, errors.Join(scheduleErr, err)
 	}
 	assigned, err := h.assignRunLocked(ctx, run.ID, node, gpuIDs, req.GPUMemoryMiB)
@@ -526,6 +535,7 @@ func (h *Hub) submitMatrixRunLocked(ctx context.Context, exp domain.Experiment, 
 			return bound, errors.Join(eventErr, advanceErr, h.daemonCtx.Err())
 		}
 		current, err := h.store.GetRunByID(context.WithoutCancel(ctx), bound.ID)
+		advanceErr = submissionErrors(advanceErr, savedPlan.ID, []domain.Run{bound}, &current.Warnings)
 		return current, errors.Join(eventErr, advanceErr, err)
 	}
 	assigned, err := h.assignRunLocked(ctx, bound.ID, node, gpuIDs, req.GPUMemoryMiB)
@@ -538,6 +548,7 @@ func (h *Hub) submitMatrixRunLocked(ctx context.Context, exp domain.Experiment, 
 	}
 	current, dispatchErr := h.dispatchRunLocked(ctx, worker, node, assigned, spec, false)
 	advErr := h.advancePlansLocked(context.WithoutCancel(ctx))
+	advErr = submissionErrors(advErr, savedPlan.ID, []domain.Run{bound}, &current.Warnings)
 	return current, errors.Join(eventErr, dispatchErr, advErr)
 }
 
@@ -594,7 +605,7 @@ func (h *Hub) resolveExplicitGPUIDs(ctx context.Context, node domain.Node, reque
 	if reuse {
 		return resolved, nil
 	}
-	active, err := h.store.ListActiveRunsByNode(ctx, node.ID)
+	active, err := h.store.ListNodeReservations(ctx, node.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -630,14 +641,51 @@ type dispatchRetryState struct {
 	rejections  int
 }
 
+// Upload and dispatch are stages of the same replay attempt. Only fresh
+// HTTP responses count as rejections. An uncertain result breaks the streak.
+func (h *Hub) recordDispatchResultLocked(id string, attempt dispatchRetryState, retry bool, err error) bool {
+	if retry && transport.IsResponseError(err) {
+		attempt.rejections++
+	} else {
+		attempt.rejections = 0
+	}
+	h.dispatchAttempts[id] = attempt
+	return attempt.rejections >= 3
+}
+
+func (h *Hub) failRejectedRunLocked(ctx context.Context, run domain.Run, cause error) (domain.Run, error) {
+	now := h.cfg.Clock().UTC()
+	return h.applyRunStateLocked(ctx, run.NodeID, store.UpdateRunStateParams{
+		RunID: run.ID, Status: domain.RunStatusFailed, StateSeq: max(run.LastStateSeq+1, 1),
+		EndedAt: &now, FailureReason: cause.Error(),
+	}, "run_failed")
+}
+
+func (h *Hub) supportsSpec(node domain.Node, worker *workerConnection, spec transport.RunSpec) bool {
+	return spec.EnvHash == "" && len(spec.DatasetRefs) == 0 && len(spec.RefBlobs) == 0 || h.workerVersion(node, worker) != ""
+}
+
 // dispatchRunLocked requires h.reconcileMu.Lock.
 // May temporarily release and reacquire h.reconcileMu during I/O.
 func (h *Hub) dispatchRunLocked(ctx context.Context, worker *workerConnection, node domain.Node, assigned domain.Run, spec transport.RunSpec, retry bool) (domain.Run, error) {
 	if err := h.daemonCtx.Err(); err != nil {
 		return assigned, err
 	}
-	if (spec.EnvHash != "" || len(spec.DatasetRefs) > 0 || len(spec.RefBlobs) > 0) && h.workerVersion(node, worker) == "" {
+	if !h.supportsSpec(node, worker, spec) {
 		return assigned, fmt.Errorf("%w: worker %s has no version for remote asset fields", domain.ErrPrecondition, node.Name)
+	}
+	// A probe can publish terminal state while Dispatch is in flight, or
+	// the reply can be lost. Record the assignment before releasing the lock.
+	// Replays must not erase a build probe that is already in the ledger.
+	if len(assigned.ActualEnv) == 0 {
+		env, err := actualEnvironment(spec, nil)
+		if err != nil {
+			return assigned, err
+		}
+		if _, _, err := h.store.UpdateRunState(ctx, store.UpdateRunStateParams{RunID: assigned.ID, ActualEnv: env}); err != nil {
+			return assigned, err
+		}
+		assigned.ActualEnv = env
 	}
 	op := h.registerOperationLocked(ctx, assigned.ID)
 	attempt := h.dispatchAttempts[assigned.ID]
@@ -670,9 +718,7 @@ func (h *Hub) dispatchRunLocked(ctx context.Context, worker *workerConnection, n
 	}
 	var reply transport.DispatchResponse
 	var err error
-	if retry && node.Mode == domain.NodeModeLocal {
-		err = h.prepareLocalRunAssets(ctx, worker, node, assigned.CodeTreeHash, spec.BaseWeights, false)
-	}
+
 	if err == nil && stateCtx.Err() == nil {
 		dispatchCtx := ctx
 		var cancel context.CancelFunc
@@ -707,18 +753,22 @@ func (h *Hub) dispatchRunLocked(ctx context.Context, worker *workerConnection, n
 	var envErr error
 	if err == nil && stateCtx.Err() == nil {
 		params.Warnings = h.datasetWarnings(node.ID, spec.DatasetRefs)
-		if len(reply.EnvPreflight) != 0 {
-			params.ActualEnv, envErr = json.Marshal(reply.EnvPreflight)
-		} else if ar, ok := worker.WorkerRPC.(assetRPC); ok && spec.EnvHash != "" {
+		preflight := reply.EnvPreflight
+		if ar, ok := worker.WorkerRPC.(assetRPC); ok && len(preflight) == 0 && spec.EnvHash != "" {
 			probeCtx, cancel := context.WithTimeout(stateCtx, h.cfg.ProbeTimeout)
 			status, readErr := ar.EnvStatus(probeCtx, spec.EnvHash)
 			h.workerRPCFailed(probeCtx, node, worker, readErr)
 			cancel()
-			if readErr == nil {
-				params.ActualEnv = status.Preflight
-			} else {
+			if readErr == nil && len(status.Preflight) > 0 {
+				readErr = domain.UnmarshalJSONNumbers(status.Preflight, &preflight)
+			}
+			if readErr != nil {
+				preflight = nil
 				envErr = fmt.Errorf("read environment preflight for run %s: %w", assigned.ID, readErr)
 			}
+		}
+		if len(preflight) > 0 {
+			params.ActualEnv, envErr = actualEnvironment(spec, preflight)
 		}
 	}
 	h.reconcileMu.Lock()
@@ -727,14 +777,8 @@ func (h *Hub) dispatchRunLocked(ctx context.Context, worker *workerConnection, n
 	}
 	// A probe or collector may already have advanced the run and removed
 	// its retry state while dispatch was waiting for a response.
-	if _, tracked := h.dispatchAttempts[assigned.ID]; tracked {
-		if retry && transport.IsResponseError(err) {
-			attempt.rejections++
-		} else {
-			attempt.rejections = 0
-		}
-		h.dispatchAttempts[assigned.ID] = attempt
-	}
+	_, tracked := h.dispatchAttempts[assigned.ID]
+	rejected := tracked && h.recordDispatchResultLocked(assigned.ID, attempt, retry, err)
 
 	if err == nil && (reply.RunID != assigned.ID || !reply.Status.Valid()) {
 		err = fmt.Errorf("%w: invalid dispatch report for run %s", domain.ErrConflict, assigned.ID)
@@ -744,23 +788,47 @@ func (h *Hub) dispatchRunLocked(ctx context.Context, worker *workerConnection, n
 		eventCtx, cancel := context.WithTimeout(stateCtx, 5*time.Second)
 		defer cancel()
 		eventErr := h.event(eventCtx, "run_dispatch_uncertain", node.ID, assigned)
-		if attempt.rejections >= 3 && op.cancel == nil {
-			now := h.cfg.Clock().UTC()
-			run, stateErr := h.applyRunStateLocked(eventCtx, node.ID, store.UpdateRunStateParams{
-				RunID: assigned.ID, Status: domain.RunStatusFailed, StateSeq: max(assigned.LastStateSeq+1, 1),
-				EndedAt: &now, FailureReason: err.Error(),
-			}, "run_failed")
+		if rejected && op.cancel == nil {
+			run, stateErr := h.failRejectedRunLocked(eventCtx, assigned, err)
 			return run, errors.Join(eventErr, stateErr)
 		}
 		return assigned, errors.Join(fmt.Errorf("dispatch run %s to %s: %w", assigned.ID, node.Name, err), eventErr)
 	}
 
+	if envErr != nil {
+		params.Warnings = append(params.Warnings, envErr.Error())
+	}
 	current, err := h.applyWorkerReplyLocked(stateCtx, node, worker, params)
 	if stateCtx.Err() != nil {
 		return current, stateCtx.Err()
 	}
 	eventErr := h.event(stateCtx, "run_dispatched", node.ID, assigned)
-	return current, errors.Join(err, eventErr, envErr)
+	return current, errors.Join(err, eventErr)
+}
+
+// The build probe describes the prepared environment. Device visibility is
+// a separate launch setting, including the empty string for CPU-only runs.
+func actualEnvironment(spec transport.RunSpec, preflight map[string]any) (json.RawMessage, error) {
+	source := "system"
+	switch {
+	case spec.EnvHash != "":
+		source = "env_spec"
+	case spec.VenvPath != "":
+		source = "venv"
+	case len(spec.Env) != 0:
+		source = "explicit_env"
+	}
+	scope := "none"
+	if len(preflight) > 0 {
+		scope = "env_build"
+	}
+	env := map[string]any{
+		"probe_scope": scope, "env_source": source,
+		"assigned_gpu_ids":     append([]string{}, spec.GPUIDs...),
+		"cuda_visible_devices": strings.Join(spec.GPUIDs, ","),
+	}
+	maps.Copy(env, preflight)
+	return json.Marshal(env)
 }
 
 func mergeEnv(base, overrides map[string]string) map[string]string {
@@ -782,10 +850,16 @@ func prepareRunIdentity(run *domain.Run, variantKey string, cfg domain.Experimen
 		return err
 	}
 	run.DeclaredEnvHash = fmt.Sprintf("%x", sha256.Sum256(declaredEnv))
+	upstream := make(map[string]string, len(bindings))
+	for _, b := range bindings {
+		if b.ArtifactSHA256 != "" {
+			upstream[b.Alias] = b.ArtifactSHA256
+		}
+	}
 	run.Fingerprint, err = domain.ComputeFingerprint(domain.FingerprintInput{
 		CodeTreeHash: run.CodeTreeHash, StepName: run.StepName, Command: run.Command, MatrixVars: run.MatrixVars,
 		DeclaredEnvHash: run.DeclaredEnvHash, DatasetManifests: run.DatasetManifests,
-		BaseWeightsSHA256: run.BaseWeightsSHA256, IgnoreArgs: cfg.FingerprintIgnoreArgs,
+		BaseWeightsSHA256: run.BaseWeightsSHA256, IgnoreArgs: cfg.FingerprintIgnoreArgs, UpstreamSHA256: upstream,
 	})
 	if err != nil {
 		return err
@@ -799,7 +873,7 @@ func prepareRunIdentity(run *domain.Run, variantKey string, cfg domain.Experimen
 }
 
 func (h *Hub) prepareLocalRunAssets(ctx context.Context, worker *workerConnection, node domain.Node, tree string, weights []transport.BlobRef, resetBackoff bool) error {
-	if err := h.uploadRunAssets(ctx, worker, node, tree, nil); err != nil {
+	if err := h.ensureRunTree(ctx, worker, node, tree); err != nil {
 		return err
 	}
 	for _, weight := range weights {

@@ -2,8 +2,10 @@ package transport
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/ennes323/perilea/internal/domain"
@@ -20,6 +22,17 @@ const CapabilityLedgerLifecycle = "ledger_lifecycle"
 // CapabilityArtifactProtection is advertised by Hubs that pin artifacts with a
 // judgment (pin_artifacts) and copy remote artifacts to the Hub (artifact pull).
 const CapabilityArtifactProtection = "artifact_protection"
+
+const (
+	CapabilityScratchDAGPlans       = "scratch_dag_plans"
+	CapabilityMultiEvidenceConclude = "multi_evidence_conclude"
+	CapabilityPlanPriority          = "plan_priority"
+	CapabilityExternalInputs        = "hub_external_inputs"
+	CapabilityArmStepResources      = "arm_step_resources"
+	CapabilityMetricDirections      = "metric_directions"
+	CapabilityLostForceRelease      = "lost_force_release"
+	CapabilityRunOutputsGC          = "run_outputs_gc"
+)
 
 type HubHealthResponse struct {
 	Status       string    `json:"status"`
@@ -136,6 +149,7 @@ type SubmitPlanRequest struct {
 	ClientRequestID string          `json:"client_request_id"`
 	Spec            domain.PlanSpec `json:"spec"`
 	DryRun          bool            `json:"dry_run"`
+	Scratch         bool            `json:"scratch,omitempty"`
 }
 
 type SubmitPlanResponse struct {
@@ -172,6 +186,7 @@ const (
 )
 
 type ControlPlanRequest struct {
+	ForceRelease   bool          `json:"force_release,omitempty"`
 	Action         ControlAction `json:"action"`
 	PlanID         string        `json:"plan_id"`
 	RunID          string        `json:"run_id"`
@@ -193,15 +208,38 @@ type WaitEventRequest struct {
 	RunID          string `json:"run_id"`
 	ExperimentID   string `json:"experiment_id"`
 	TimeoutSeconds int    `json:"timeout_seconds"`
+	Payload        string `json:"payload,omitempty"`
+	Limit          int    `json:"limit,omitempty"`
 }
 
 type WaitEventResponse struct {
+	HasMore  bool           `json:"has_more,omitempty"`
 	Events   []domain.Event `json:"events"`
 	LastSeq  int64          `json:"last_seq"`
 	Terminal bool           `json:"terminal"`
 }
 
+type EvidenceRef struct {
+	CompareQuery *domain.CompareQuery `json:"compare_query,omitempty"`
+	Query        *domain.CompareQuery `json:"query,omitempty"`
+	EvidenceID   string               `json:"evidence_id"`
+}
+
+// ResolveQuery canonicalizes the optional query alias onto CompareQuery and
+// rejects requests that supply differing compare_query and query objects.
+func (r *EvidenceRef) ResolveQuery() (*domain.CompareQuery, error) {
+	if r.CompareQuery != nil && r.Query != nil && !r.CompareQuery.Equal(*r.Query) {
+		return nil, fmt.Errorf("%w: conflicting compare_query and query in more_evidence; use one spelling", domain.ErrInvalidArgument)
+	}
+	if r.CompareQuery == nil {
+		r.CompareQuery = r.Query
+	}
+	r.Query = nil
+	return r.CompareQuery, nil
+}
+
 type ConcludeRequest struct {
+	MoreEvidence         []EvidenceRef             `json:"more_evidence,omitempty"`
 	ExperimentName       string                    `json:"experiment_name"`
 	VariantName          string                    `json:"variant_name,omitempty"`
 	Note                 *string                   `json:"note,omitempty"`
@@ -230,6 +268,8 @@ type ConcludeResponse struct {
 type BriefRequest struct {
 	ExperimentName string `json:"experiment_name"`
 	VariantName    string `json:"variant_name,omitempty"`
+	Detail         string `json:"detail,omitempty"`
+	JudgmentID     string `json:"judgment_id,omitempty"`
 }
 
 type LedgerAction string
@@ -383,6 +423,31 @@ type CompareRequest struct {
 	IncludeArchived bool `json:"include_archived,omitempty"`
 }
 
+type CompareBatchRequest struct {
+	CompareRequest
+	PlanIDs []string `json:"plan_ids"`
+}
+
+func (req CompareBatchRequest) Validate() error {
+	if req.PlanID != "" || len(req.PlanIDs) == 0 {
+		return fmt.Errorf("%w: plan_ids must be nonempty and cannot be combined with plan_id", domain.ErrInvalidArgument)
+	}
+	seen := make(map[string]bool)
+	for _, id := range req.PlanIDs {
+		if strings.TrimSpace(id) == "" || seen[id] {
+			return fmt.Errorf("%w: plan_ids must contain distinct nonempty IDs", domain.ErrInvalidArgument)
+		}
+		seen[id] = true
+	}
+	return nil
+}
+
+type CompareBatchItem struct {
+	Query      domain.CompareQuery  `json:"query"`
+	EvidenceID string               `json:"evidence_id"`
+	Report     domain.CompareReport `json:"report"`
+}
+
 type DiffRequest struct {
 	ExperimentName string `json:"experiment_name,omitempty"`
 	RefA           string `json:"ref_a"`
@@ -403,11 +468,40 @@ type PullArtifactRequest struct {
 }
 
 type GCRequest struct {
+	RunOutputs       bool   `json:"run_outputs,omitempty"`
 	ExperimentName   string `json:"experiment_name,omitempty"`
 	OlderThanSeconds int64  `json:"older_than_seconds"`
 	Superseded       bool   `json:"superseded"`
 	Smoke            bool   `json:"smoke"`
 	DryRun           bool   `json:"dry_run"`
+}
+
+// LedgerListRequest selects a lightweight ledger index. Zero limit means all rows.
+type LedgerListRequest struct {
+	ExperimentName  string `json:"experiment_name,omitempty"`
+	IncludeArchived bool   `json:"include_archived,omitempty"`
+	Limit           int    `json:"limit,omitempty"`
+}
+
+type LedgerListResponse struct {
+	Items     []LedgerItem `json:"items"`
+	Truncated bool         `json:"truncated"`
+}
+
+// LedgerItem omits configuration, plan specs, command lines and metrics.
+type LedgerItem struct {
+	ID              string          `json:"id"`
+	ExperimentID    string          `json:"experiment_id,omitempty"`
+	Name            string          `json:"name,omitempty"`
+	CurrentName     string          `json:"current_name,omitempty"`
+	Revision        int             `json:"revision,omitempty"`
+	Status          string          `json:"status,omitempty"`
+	Scope           domain.RunScope `json:"scope,omitempty"`
+	StepName        string          `json:"step_name,omitempty"`
+	VariantID       string          `json:"variant_id,omitempty"`
+	CreatedByPlanID string          `json:"created_by_plan_id,omitempty"`
+	CreatedAt       time.Time       `json:"created_at"`
+	ArchivedAt      *time.Time      `json:"archived_at,omitempty"`
 }
 
 type ListRunsRequest struct {
@@ -434,6 +528,11 @@ type HubBackupManifest struct {
 }
 
 type HubHandler interface {
+	RunOutputReader
+	ListExperiments(context.Context, LedgerListRequest) (LedgerListResponse, error)
+	ListVariants(context.Context, LedgerListRequest) (LedgerListResponse, error)
+	ListPlans(context.Context, LedgerListRequest) (LedgerListResponse, error)
+	ListRunsPage(context.Context, LedgerListRequest) (LedgerListResponse, error)
 	Health(ctx context.Context) (HubHealthResponse, error)
 	BackupHub(ctx context.Context, dst io.Writer) error
 	RegisterNode(ctx context.Context, req RegisterNodeRequest) (domain.Node, error)
@@ -456,6 +555,7 @@ type HubHandler interface {
 	ManageNode(ctx context.Context, req ManageNodeRequest) (ManageNodeResponse, error)
 	SyncNode(ctx context.Context, req SyncNodeRequest) (SyncNodeResponse, error)
 	GetStatus(ctx context.Context, req StatusRequest) (domain.StatusSummary, error)
+	CompareBatch(ctx context.Context, req CompareBatchRequest) ([]CompareBatchItem, error)
 	Compare(ctx context.Context, req CompareRequest) (domain.CompareReport, error)
 	Diff(ctx context.Context, req DiffRequest) (domain.DiffReport, error)
 	PinArtifact(ctx context.Context, req PinArtifactRequest) (domain.Artifact, error)

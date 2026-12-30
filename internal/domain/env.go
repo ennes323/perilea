@@ -6,6 +6,17 @@ import (
 	"strings"
 )
 
+// IsAgentEnvVar reports whether daemons and runs should drop an inherited agent variable.
+// Only runs also drop inherited PERILEA_* variables.
+func IsAgentEnvVar(name string) bool {
+	return name == "CLAUDECODE" ||
+		strings.HasPrefix(name, "T3CODE_") ||
+		strings.HasPrefix(name, "CLAUDE_CODE_") ||
+		strings.HasPrefix(name, "CODEX_") ||
+		strings.HasPrefix(name, "ANTIGRAVITY_") ||
+		strings.HasPrefix(name, "NOEMA_")
+}
+
 // EnvVarToken is the shell-safe part of a dataset or reference variable.
 func EnvVarToken(name string) string {
 	return strings.Map(func(r rune) rune {

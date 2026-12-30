@@ -51,7 +51,9 @@ func (s *Store) PublishRunOutputs(ctx context.Context, params PublishRunOutputsP
 			return result, fmt.Errorf("%w: artifact %q belongs to run %s, not %s",
 				domain.ErrInvalidArgument, art.Name, art.RunID, params.RunID)
 		}
-		if err := validateArtifact(art); err != nil {
+		// An older Hub may have admitted a name that new submissions reject.
+		// Keep its exact ledger key so the terminal report can release the GPU.
+		if err := validateArtifactMetadata(art); err != nil {
 			return result, err
 		}
 		for _, loc := range output.Locations {

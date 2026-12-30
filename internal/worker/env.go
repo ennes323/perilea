@@ -5,7 +5,6 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -16,27 +15,12 @@ import (
 
 const accessExecute = 1 // POSIX X_OK
 
-var argvVariable = regexp.MustCompile(`\${PERILEA_[A-Za-z0-9_]+}|\$PERILEA_[A-Za-z0-9_]+|{[^{}]+}`)
-
-// executionEnv gives the argument list and the complete environment of a run, with the
-// variables of the calling process as the base.
-func executionEnv(spec transport.RunSpec, outDir, weightsDir string) (argv, env []string, err error) {
-	parent := inheritedEnv(os.Environ())
-	argv, overlay, err := executionOverlay(spec, outDir, weightsDir, parent)
-	if err != nil {
-		return nil, nil, err
-	}
-	return argv, mergeEnv(parent, overlay), nil
-}
-
-// inheritedEnv drops the variables of agent tools from a process environment.
+// inheritedEnv drops Perilea and agent variables from a process environment.
 func inheritedEnv(environ []string) map[string]string {
 	values := make(map[string]string, len(environ))
 	for _, entry := range environ {
 		name, value, _ := strings.Cut(entry, "=")
-		if strings.HasPrefix(name, "PERILEA_") || name == "CLAUDECODE" || strings.HasPrefix(name, "T3CODE_") ||
-			strings.HasPrefix(name, "CLAUDE_CODE_") || strings.HasPrefix(name, "CODEX_") ||
-			strings.HasPrefix(name, "ANTIGRAVITY_") || strings.HasPrefix(name, "NOEMA_") {
+		if strings.HasPrefix(name, "PERILEA_") || domain.IsAgentEnvVar(name) {
 			continue
 		}
 		values[name] = value
@@ -60,10 +44,10 @@ func mergeEnv(base, overlay map[string]string) []string {
 // the parent environment. Only the overlay is stored with the run, so parent secrets stay out of spec.json.
 func executionOverlay(spec transport.RunSpec, outDir, weightsDir string, parent map[string]string) (argv []string, overlay map[string]string, err error) {
 	runVars := map[string]string{
-		"PERILEA_RUN_ID":      spec.RunID,
-		"PERILEA_RUN_NAME":    spec.RunName,
-		"PERILEA_OUTPUT_DIR":  outDir,
-		"PERILEA_WEIGHTS_DIR": weightsDir,
+		domain.EnvRunID:      spec.RunID,
+		domain.EnvRunName:    spec.RunName,
+		domain.EnvOutputDir:  outDir,
+		domain.EnvWeightsDir: weightsDir,
 	}
 	// Legacy Worker requests can carry an unnamed default directory.
 	names := slices.DeleteFunc(slices.Collect(maps.Keys(spec.DataDirs)), func(name string) bool { return name == "" })
@@ -75,16 +59,16 @@ func executionOverlay(spec transport.RunSpec, outDir, weightsDir string, parent 
 	}
 	for name, path := range spec.DataDirs {
 		if name == "" || len(spec.DataDirs) == 1 {
-			runVars["PERILEA_DATA_DIR"] = path
+			runVars[domain.EnvDataDir] = path
 		}
 		if name != "" {
-			runVars["PERILEA_DATA_"+domain.EnvVarToken(name)+"_DIR"] = path
-			runVars["PERILEA_DATA_"+strings.ToUpper(name)+"_DIR"] = path
+			runVars[domain.EnvDataPrefix+domain.EnvVarToken(name)+"_DIR"] = path
+			runVars[domain.EnvDataPrefix+strings.ToUpper(name)+"_DIR"] = path
 		}
 	}
 	for alias, path := range spec.Refs {
-		runVars["PERILEA_REF_"+domain.EnvVarToken(alias)] = path
-		runVars["PERILEA_REF_"+strings.ToUpper(alias)] = path
+		runVars[domain.EnvRefPrefix+domain.EnvVarToken(alias)] = path
+		runVars[domain.EnvRefPrefix+strings.ToUpper(alias)] = path
 	}
 	if spec.UpstreamManifestPath != "" {
 		runVars[domain.EnvUpstreamManifest] = spec.UpstreamManifestPath
@@ -115,16 +99,7 @@ func executionOverlay(spec transport.RunSpec, outDir, weightsDir string, parent 
 
 	argv = make([]string, len(spec.Command))
 	for i, arg := range spec.Command {
-		argv[i] = argvVariable.ReplaceAllStringFunc(arg, func(token string) string {
-			if name, ok := strings.CutPrefix(token, "$"); ok {
-				if value, ok := runVars[strings.Trim(name, "{}")]; ok {
-					return value
-				}
-			} else if value, ok := spec.MatrixVars[token[1:len(token)-1]]; ok {
-				return fmt.Sprint(value)
-			}
-			return token
-		})
+		argv[i] = domain.ExpandCommandArgument(arg, spec.MatrixVars, runVars)
 	}
 
 	if spec.VenvPath != "" {

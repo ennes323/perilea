@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -16,8 +18,16 @@ import (
 )
 
 type Store struct {
+	hasV4  atomic.Bool
 	writer *sql.DB
 	reader *sql.DB
+
+	weightMu       sync.Mutex
+	pendingWeights map[string]int
+}
+
+func ledgerPragmas() url.Values {
+	return url.Values{"_pragma": {"busy_timeout(5000)", "foreign_keys(1)", "cache_size(-32000)", "temp_store(MEMORY)"}}
 }
 
 func Open(ctx context.Context, dbPath string) (*Store, error) {
@@ -50,8 +60,8 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		}
 	}
 	dsn := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
-	pragmas := url.Values{"_pragma": {"busy_timeout(5000)", "journal_mode(WAL)", "foreign_keys(1)",
-		"cache_size(-32000)", "temp_store(MEMORY)"}}
+	pragmas := ledgerPragmas()
+	pragmas.Add("_pragma", "journal_mode(WAL)")
 	dsn.RawQuery = pragmas.Encode()
 
 	writer, err := sql.Open(DriverName, dsn.String())
@@ -130,6 +140,9 @@ func (s *Store) ReaderDB() *sql.DB {
 
 // SchemaVersion returns the active ledger schema version.
 func (s *Store) SchemaVersion() int {
+	if s.hasV4.Load() {
+		return featureVersion
+	}
 	return schemaVersion
 }
 
@@ -159,8 +172,11 @@ func (s *Store) Backup(ctx context.Context, dstPath string) error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close temporary ledger backup: %w", err)
 	}
-	if _, err := s.writer.ExecContext(ctx, "VACUUM INTO ?", tmp.Name()); err != nil {
+	if err := s.vacuumInto(ctx, tmp.Name()); err != nil {
 		return fmt.Errorf("backup ledger: %w", mapError(err))
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	// Publish atomically without replacing a destination created during VACUUM.
 	if err := os.Link(tmp.Name(), abs); err != nil {
@@ -172,9 +188,37 @@ func (s *Store) Backup(ctx context.Context, dstPath string) error {
 	return nil
 }
 
+// Resolve the live ledger through the reader pool so a closed Store cannot
+// silently reopen it. Release that reader before starting the long copy.
+// mode=ro protects the source. query_only would also forbid writing the copy.
+func (s *Store) vacuumInto(ctx context.Context, dst string) error {
+	var path string
+	if err := s.reader.QueryRowContext(ctx, "SELECT file FROM pragma_database_list WHERE name = 'main'").Scan(&path); err != nil {
+		return err
+	}
+	pragmas := ledgerPragmas()
+	pragmas.Set("mode", "ro")
+	dsn := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: pragmas.Encode()}
+	db, err := sql.Open(DriverName, dsn.String())
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if err := verifyPragmas(ctx, db); err != nil {
+		return err
+	}
+	_, err = db.ExecContext(ctx, "VACUUM INTO ?", dst)
+	return err
+}
+
 // WriteTx runs fn with a reserved writer connection and an immediate transaction.
 // The callback must finish using tx before it returns.
 func (s *Store) WriteTx(ctx context.Context, fn func(*Tx) error) (err error) {
+	return s.writeTx(ctx, false, fn)
+}
+
+func (s *Store) writeTx(ctx context.Context, migrating bool, fn func(*Tx) error) (err error) {
 	conn, err := s.writer.Conn(ctx)
 	if err != nil {
 		return err
@@ -196,18 +240,31 @@ func (s *Store) WriteTx(ctx context.Context, fn func(*Tx) error) (err error) {
 		}
 	}()
 
-	if err := fn(&Tx{conn: conn}); err != nil {
+	v, err := checkedVersion(ctx, conn, migrating)
+	if err != nil {
+		return err
+	}
+	tx := &Tx{conn: conn, hasV4: v == featureVersion}
+	if err := fn(tx); err != nil {
 		return mapError(err)
 	}
-	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+	// Once SQLite starts committing, cancellation must not obscure its result.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(context.WithoutCancel(ctx), "COMMIT"); err != nil {
 		return fmt.Errorf("commit write transaction: %w", mapError(err))
 	}
 	committed = true
+	if tx.hasV4 {
+		s.hasV4.Store(true)
+	}
 	return nil
 }
 
 type Tx struct {
-	conn *sql.Conn
+	hasV4 bool
+	conn  *sql.Conn
 }
 
 func (tx *Tx) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
@@ -220,4 +277,23 @@ func (tx *Tx) QueryContext(ctx context.Context, query string, args ...any) (*sql
 
 func (tx *Tx) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
 	return tx.conn.QueryRowContext(ctx, query, args...)
+}
+
+// InspectBackup checks a completed, standalone VACUUM INTO image without
+// opening a writer or running migrations against the copy.
+func InspectBackup(ctx context.Context, path string) (int, error) {
+	dsn := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "mode=ro&immutable=1"}
+	db, err := sql.Open(DriverName, dsn.String())
+	if err != nil {
+		return 0, err
+	}
+	defer db.Close()
+	var status string
+	if err := db.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&status); err != nil {
+		return 0, err
+	}
+	if status != "ok" {
+		return 0, fmt.Errorf("backup integrity check: %s", status)
+	}
+	return checkedVersion(ctx, db, false)
 }

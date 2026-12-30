@@ -79,6 +79,7 @@ type CompareReport struct {
 type CompareCohortKind string
 
 const (
+	CompareCohortPlan     CompareCohortKind = "plan"
 	CompareCohortGeneral  CompareCohortKind = "general"
 	CompareCohortNamedArm CompareCohortKind = "named_arm"
 	CompareCohortSweep    CompareCohortKind = "sweep"

@@ -2,10 +2,15 @@ package transport
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"sync"
+
+	"github.com/ennes323/perilea/internal/domain"
 )
 
 type WorkerClient struct {
@@ -45,6 +50,20 @@ func (c *WorkerClient) Close() error {
 	return c.closeErr
 }
 
+// Health falls back to the legacy probe only when the Worker lacks the route.
+func (c *WorkerClient) Health(ctx context.Context) (WorkerHealthResponse, error) {
+	health, err := callJSON[WorkerHealthResponse](ctx, c.rpc, http.MethodGet, "/v1/health", nil)
+	var rpcErr *responseError
+	if errors.As(err, &rpcErr) && rpcErr.status == http.StatusNotFound {
+		probe, err := c.Probe(ctx)
+		if err != nil {
+			return WorkerHealthResponse{}, err
+		}
+		return WorkerHealthResponse{Status: "ok", Version: probe.Version}, nil
+	}
+	return health, err
+}
+
 func (c *WorkerClient) Probe(ctx context.Context) (WorkerProbe, error) {
 	return callJSON[WorkerProbe](ctx, c.rpc, http.MethodGet, "/v1/probe", nil)
 }
@@ -63,6 +82,35 @@ func (c *WorkerClient) DeleteRunOutputs(ctx context.Context, runID string, req D
 
 func (c *WorkerClient) LogsTail(ctx context.Context, runID string, req LogsTailRequest) (LogsTailResponse, error) {
 	return callJSON[LogsTailResponse](ctx, c.rpc, http.MethodGet, logsURL(runID, req), nil)
+}
+
+func (c *WorkerClient) ListRunOutputs(ctx context.Context, runID string) (RunOutputsListResponse, error) {
+	resp, err := callJSON[RunOutputsListResponse](ctx, c.rpc, http.MethodGet, "/v1/runs/"+url.PathEscape(runID)+"/outputs", nil)
+	return resp, workerOutputError(err)
+}
+
+func (c *WorkerClient) TailRunOutput(ctx context.Context, runID string, req RunOutputTailRequest) (RunOutputTailResponse, error) {
+	resp, err := callJSON[RunOutputTailResponse](ctx, c.rpc, http.MethodGet, runOutputTailURL(runID, req), nil)
+	return resp, workerOutputError(err)
+}
+
+func runOutputTailURL(runID string, req RunOutputTailRequest) string {
+	query := url.Values{"path": {req.Path}}
+	if req.TailLines != 0 {
+		query.Set("tail", strconv.Itoa(req.TailLines))
+	}
+	if req.MaxBytes != 0 {
+		query.Set("max_bytes", strconv.Itoa(req.MaxBytes))
+	}
+	return "/v1/runs/" + url.PathEscape(runID) + "/outputs/tail?" + query.Encode()
+}
+
+func workerOutputError(err error) error {
+	var rpcErr *responseError
+	if errors.As(err, &rpcErr) && rpcErr.status == http.StatusNotFound && rpcErr.cause == nil {
+		return fmt.Errorf("%w: the remote Worker does not support live output inspection; upgrade the Worker", domain.ErrPrecondition)
+	}
+	return err
 }
 
 func (c *WorkerClient) UploadTreeTar(ctx context.Context, treeHash string, r io.Reader) error {

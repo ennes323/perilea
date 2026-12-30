@@ -24,7 +24,7 @@ type Observation struct {
 	// whose runs record none.
 	SnapshotCommit, CodeTreeHash string
 	Run                          domain.Run
-	// Build fills an empty MetricsDigest from Run.Metrics, an empty ConfigState from
+	// Build fills an empty MetricsDigest from Run.Metrics for v2, an empty ConfigState from
 	// ObservedConfig ("reported" or "not_requested"), and an empty ConfigDigest of a reported config.
 	MetricsDigest, ConfigState, ConfigDigest string
 	ObservedConfig                           map[string]any
@@ -59,6 +59,7 @@ type BuildRequest struct {
 	LatestRevisions       map[string]int
 	EmitV2                bool
 	BaselineDriftFindings []domain.DesignFinding
+	Limitations           []domain.CompareLimitation
 }
 
 // BuildOutput is the report, its frozen evidence, and the plan design verification.
@@ -69,7 +70,6 @@ type BuildOutput struct {
 }
 
 // Build aggregates observations into a cmp:v1 comparison, or with EmitV2 a cmp:v2 one.
-// A cmp:v1 request gives the evidence ID that AggregateWithEvidence gives for the same runs.
 func Build(req BuildRequest) (BuildOutput, error) {
 	query, err := normalizeQuery(req.Query)
 	if err != nil {
@@ -100,11 +100,11 @@ func Build(req BuildRequest) (BuildOutput, error) {
 		cohorts = append(cohorts, c)
 		byID[c.cohort.CohortID] = cohortRows{groupBy: c.cohort.GroupBy}
 	}
-	display, err := prepareObservations(req.Observations, byID, req.LatestRevisions)
+	display, err := prepareObservations(req.Observations, byID, req.LatestRevisions, req.EmitV2)
 	if err != nil {
 		return BuildOutput{}, err
 	}
-	verification, err := prepareObservations(req.VerificationObservations, nil, req.LatestRevisions)
+	verification, err := prepareObservations(req.VerificationObservations, nil, req.LatestRevisions, req.EmitV2)
 	if err != nil {
 		return BuildOutput{}, err
 	}
@@ -142,7 +142,7 @@ func Build(req BuildRequest) (BuildOutput, error) {
 		}
 	}
 
-	interp := &domain.CompareInterpretation{}
+	interp := &domain.CompareInterpretation{Limitations: slices.Clone(req.Limitations)}
 	if len(cohorts) == 1 {
 		c := cohorts[0]
 		if c.selector.active() {
@@ -170,7 +170,8 @@ func Build(req BuildRequest) (BuildOutput, error) {
 			applyBaseline(rows, base)
 		}
 		interpretRows(interp, rows, cohortInterpretation{
-			base: base, isBase: isBase, spec: c.spec, identity: req.EmitV2 && c.identity(), active: c.selector.active(), grouped: c.selector.grouped,
+			base: base, isBase: isBase, spec: c.spec, grouped: c.selector.grouped,
+			identity: req.EmitV2 && c.identity(), reportMissingBaseline: req.EmitV2 && c.selector.active(),
 		}, flat)
 		start = end
 	}
@@ -194,12 +195,21 @@ func Build(req BuildRequest) (BuildOutput, error) {
 		dv = VerifyPlanObservedObservations(*verificationSpec, source, &report, req.BaselineDriftFindings, exploratory)
 	}
 
-	var evidence domain.CompareEvidence
 	if req.EmitV2 {
 		report.DesignVerification = dv
+	}
+	if len(report.Rows) == 0 {
+		return BuildOutput{Report: &report, DesignVerification: dv}, nil
+	}
+	var evidence domain.CompareEvidence
+	if req.EmitV2 {
 		digest := req.ResearchDigest
-		if digest == "" && req.Research != nil {
-			if digest, err = researchDigest(*req.Research); err != nil {
+		research := req.Research
+		if r := researchOf(req.PlanSpec); research == nil && r != nil && len(r.MetricDirections) > 0 {
+			research = r
+		}
+		if digest == "" && research != nil {
+			if digest, err = researchDigest(*research); err != nil {
 				return BuildOutput{}, errNotCanonical
 			}
 		}
@@ -217,9 +227,9 @@ func Build(req BuildRequest) (BuildOutput, error) {
 	return BuildOutput{Report: &report, Evidence: &evidence, DesignVerification: dv}, nil
 }
 
-// ComputeMetricsDigest returns the hex SHA-256 of the canonical metrics object, including
+// computeMetricsDigest returns the hex SHA-256 of the canonical metrics object, including
 // measurement conditions and explicit nulls. Undecodable metrics hash as raw bytes.
-func ComputeMetricsDigest(rawJSON string) string {
+func computeMetricsDigest(rawJSON string) string {
 	if rawJSON == "" {
 		return ""
 	}
@@ -347,7 +357,7 @@ func residualAxes(c *resolvedCohort, observations []Observation) []string {
 
 // prepareObservations copies observations with their defaults filled in. With cohorts it
 // rejects an observation of an unknown cohort.
-func prepareObservations(in []Observation, cohorts map[string]cohortRows, latest map[string]int) ([]Observation, error) {
+func prepareObservations(in []Observation, cohorts map[string]cohortRows, latest map[string]int, emitV2 bool) ([]Observation, error) {
 	out := make([]Observation, 0, len(in))
 	for _, o := range in {
 		if cohorts != nil {
@@ -363,8 +373,8 @@ func prepareObservations(in []Observation, cohorts map[string]cohortRows, latest
 				o.LatestRevision = revision
 			}
 		}
-		if o.MetricsDigest == "" {
-			o.MetricsDigest = ComputeMetricsDigest(string(o.Run.Metrics))
+		if emitV2 && o.MetricsDigest == "" {
+			o.MetricsDigest = computeMetricsDigest(string(o.Run.Metrics))
 		}
 		if o.ConfigState == "" {
 			o.ConfigState = "not_requested"

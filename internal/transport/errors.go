@@ -28,7 +28,8 @@ var domainErrors = []struct {
 	{domain.ErrSnapshotGuard, http.StatusUnprocessableEntity, "snapshot_guard"},
 }
 
-func WriteError(w http.ResponseWriter, err error) {
+// DescribeError uses the same error codes for RPC and one-shot CLI failures.
+func DescribeError(err error) (ErrorResponse, int) {
 	response := ErrorResponse{Code: "internal", Message: err.Error()}
 	status := http.StatusInternalServerError
 	for _, entry := range domainErrors {
@@ -43,6 +44,11 @@ func WriteError(w http.ResponseWriter, err error) {
 		status = http.StatusRequestEntityTooLarge
 		response = ErrorResponse{Code: "invalid_argument", Message: fmt.Sprintf("JSON request too large (limit %d bytes)", overflow.Limit)}
 	}
+	return response, status
+}
+
+func WriteError(w http.ResponseWriter, err error) {
+	response, status := DescribeError(err)
 	body, _ := json.Marshal(response)
 	body = append(body, '\n')
 	w.Header().Set("Content-Type", "application/json")
@@ -52,6 +58,7 @@ func WriteError(w http.ResponseWriter, err error) {
 }
 
 type responseError struct {
+	status  int
 	message string
 	cause   error
 }
@@ -73,8 +80,8 @@ func DecodeError(statusCode int, body []byte) error {
 	}
 	for _, entry := range domainErrors {
 		if (statusCode == entry.status || statusCode == http.StatusRequestEntityTooLarge && entry.cause == domain.ErrInvalidArgument) && response.Code == entry.code {
-			return &responseError{message: response.Message, cause: entry.cause}
+			return &responseError{status: statusCode, message: response.Message, cause: entry.cause}
 		}
 	}
-	return &responseError{message: response.Message}
+	return &responseError{status: statusCode, message: response.Message}
 }

@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -35,8 +36,53 @@ func (cache planSpecs) get(plan domain.Plan) (domain.SavedPlanSpec, error) {
 	return spec, nil
 }
 
-func (h *Hub) runMetadata(ctx context.Context, run domain.Run, plan domain.Plan) (runMetadata, error) {
-	return h.readRunMetadata(ctx, run, plan, nil, true)
+// Only warm immutable specs. An unavailable or malformed plan falls back
+// to the individual read so other runs can still make progress.
+func (h *Hub) preloadSpecs(ctx context.Context, runs []domain.Run, specs planSpecs, queuedOnly bool) {
+	var ids []string
+	seen := make(map[string]bool)
+	for _, run := range runs {
+		id := run.CreatedByPlanID
+		if id == "" || seen[id] || queuedOnly && run.Status != domain.RunStatusQueued {
+			continue
+		}
+		if _, ok := specs[id]; ok {
+			continue
+		}
+		ids = append(ids, id)
+		seen[id] = true
+	}
+	if len(ids) == 0 {
+		return
+	}
+	plans, err := h.store.GetPlansByIDs(ctx, ids)
+	if err != nil {
+		return
+	}
+	for _, plan := range plans {
+		_, _ = specs.get(plan)
+	}
+}
+
+// A pass reads names and dataset roots only for runs that need them.
+// Keep fallback reads per run on batch failure to isolate lookup errors.
+type passExperiments map[string]domain.Experiment
+
+func (h *Hub) preloadExperiments(ctx context.Context, exps passExperiments, ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	rows, err := h.store.GetExperimentsByIDs(ctx, ids)
+	if err == nil {
+		maps.Copy(exps, rows)
+	}
+}
+
+func (h *Hub) passExperiment(ctx context.Context, exps passExperiments, id string) (domain.Experiment, error) {
+	if exp, ok := exps[id]; ok {
+		return exp, nil
+	}
+	return h.store.GetExperimentByID(ctx, id)
 }
 
 func (h *Hub) runMetadataForPass(ctx context.Context, run domain.Run, plan domain.Plan, cache planSpecs) (runMetadata, error) {
@@ -45,34 +91,44 @@ func (h *Hub) runMetadataForPass(ctx context.Context, run domain.Run, plan domai
 
 // Preview and reuse lookups must not populate the metadata cache.
 func (h *Hub) readRunMetadata(ctx context.Context, run domain.Run, plan domain.Plan, cache planSpecs, persist bool) (runMetadata, error) {
+	cacheMeta := persist && !run.Status.IsTerminal()
 	if run.CreatedByPlanID == "" {
-		meta, ok, err := h.loadRunMetadata(run.ID)
+		meta, ok, err := h.loadRunMetadataCached(run.ID, cacheMeta)
 		if err != nil {
 			return runMetadata{}, err
 		}
 		if ok {
 			return meta, nil
 		}
+		if run.Status == domain.RunStatusQueued {
+			return runMetadata{}, fmt.Errorf("%w: dispatch metadata unavailable", domain.ErrPrecondition)
+		}
 		return runMetadata{GPUsRequired: len(run.GPUIDs), GPUMemoryMiB: run.GPUMemoryMiB}, nil
 	}
-	if plan.ID == "" {
+	saved, ok := cache[run.CreatedByPlanID]
+	if !ok {
+		if plan.ID == "" {
+			var err error
+			plan, err = h.store.GetPlanByID(ctx, run.CreatedByPlanID)
+			if err != nil {
+				return runMetadata{}, err
+			}
+		}
 		var err error
-		plan, err = h.store.GetPlanByID(ctx, run.CreatedByPlanID)
+		saved, err = cache.get(plan)
 		if err != nil {
 			return runMetadata{}, err
 		}
 	}
-	saved, err := cache.get(plan)
+	step, err := h.effectiveRunStep(ctx, saved, run)
 	if err != nil {
 		return runMetadata{}, err
 	}
-	step, err := planStep(saved, run.StepName)
-	if err != nil {
-		return runMetadata{}, err
-	}
-	if len(step.Nodes) > 0 {
-		meta, ok, err := h.loadRunMetadata(run.ID)
+	cachePlacement := len(step.Nodes) > 0 && !saved.HasArmResources() && len(saved.HubExternalInputs) == 0
+	if cachePlacement {
+		meta, ok, err := h.loadRunMetadataCached(run.ID, cacheMeta)
 		if err != nil || ok {
+			meta.planScoped = step.EffectiveScope() == domain.PlanSlotScopePlan
 			return meta, err
 		}
 	}
@@ -85,6 +141,7 @@ func (h *Hub) readRunMetadata(ctx context.Context, run domain.Run, plan domain.P
 		artifacts = append(artifacts, transport.ArtifactSpec{Name: artifact.Name, Path: artifact.Path})
 	}
 	meta := runMetadata{
+		planScoped:   step.EffectiveScope() == domain.PlanSlotScopePlan,
 		GPUsRequired: step.GPUs, AllowedNodes: allowedNodes,
 		GPUMemoryMiB: step.GPUMemoryMiB, GPUPacking: saved.Scheduling.EffectiveGPUPacking(),
 		EnvSpec: saved.Config.EnvSpec, Datasets: saved.Config.Datasets,
@@ -94,7 +151,15 @@ func (h *Hub) readRunMetadata(ctx context.Context, run domain.Run, plan domain.P
 			ResultFiles: planResultFiles(saved.Config, step), Artifacts: artifacts, StallTimeoutSeconds: step.StallTimeoutSeconds,
 		},
 	}
-	if persist && len(step.Nodes) > 0 && !run.Status.IsTerminal() {
+	for _, in := range saved.HubExternalInputs {
+		if in.Step == run.StepName {
+			if meta.external == nil {
+				meta.external = make(map[string]domain.SavedPlanExternalInput)
+			}
+			meta.external[in.Alias] = in
+		}
+	}
+	if persist && cachePlacement && !run.Status.IsTerminal() {
 		return meta, h.saveRunMetadata(run.ID, meta)
 	}
 	return meta, nil
@@ -120,6 +185,7 @@ func (h *Hub) scheduleReadyLocked(ctx context.Context, fresh map[string]*workerC
 	var scheduleErr error
 	excluded := make(map[string]bool)
 	specs := make(planSpecs)
+	stale := make(map[string]string)
 	for {
 		if h.dirtyPlans {
 			scheduleErr = errors.Join(scheduleErr, h.advancePlansForPassLocked(ctx, specs))
@@ -129,7 +195,7 @@ func (h *Hub) scheduleReadyLocked(ctx context.Context, fresh map[string]*workerC
 		// status, GPUs, instance, applicable plan slot and assignment conflicts.
 		// The next iteration rechecks dirtyPlans under lock.
 		h.reconcileMu.Unlock()
-		progress, err := h.dispatchQueued(ctx, excluded, specs, fresh)
+		progress, err := h.dispatchQueued(ctx, excluded, specs, fresh, stale)
 		h.reconcileMu.Lock()
 		scheduleErr = errors.Join(scheduleErr, err)
 		if err := h.schedulingError(ctx); err != nil {
@@ -163,10 +229,12 @@ func parallelFor(n int, fn func(int)) {
 }
 
 type queuedDispatch struct {
-	run     domain.Run
-	meta    runMetadata
-	deps    []domain.RunDep
-	sources map[scheduler.AssetKey]assetSource
+	experiments passExperiments
+	specs       planSpecs
+	run         domain.Run
+	meta        runMetadata
+	deps        []domain.RunDep
+	sources     map[scheduler.AssetKey]assetSource
 }
 
 // No new queue reads or assignments once shutdown starts. The request
@@ -178,28 +246,91 @@ func (h *Hub) schedulingError(ctx context.Context) error {
 	return h.daemonCtx.Err()
 }
 
-func (h *Hub) dispatchQueued(ctx context.Context, excluded map[string]bool, specs planSpecs, fresh map[string]*workerConnection) (bool, error) {
+// Keep the identity of failed work through a pass-wide errors.Join. Only
+// submission responses demote unrelated or pass-wide failures to warnings.
+// An empty run and plan ID denotes a pass-wide failure.
+type schedulingFailure struct {
+	runID, planID string
+	cause         error
+}
+
+func (e *schedulingFailure) Error() string { return e.cause.Error() }
+func (e *schedulingFailure) Unwrap() error { return e.cause }
+
+func submissionErrors(err error, planID string, runs []domain.Run, warnings *[]string) error {
+	if err == nil {
+		return nil
+	}
+	owned := make(map[string]bool, len(runs))
+	for _, r := range runs {
+		owned[r.ID] = true
+	}
+	var keep []error
+	var visit func(error)
+	visit = func(err error) {
+		switch e := err.(type) {
+		case *schedulingFailure:
+			if !owned[e.runID] && (e.planID == "" || e.planID != planID) {
+				*warnings = append(*warnings, e.Error())
+				return
+			}
+		case interface{ Unwrap() []error }:
+			for _, part := range e.Unwrap() {
+				visit(part)
+			}
+			return
+		}
+		keep = append(keep, err)
+	}
+	visit(err)
+	return errors.Join(keep...)
+}
+
+func (h *Hub) dispatchQueued(ctx context.Context, excluded map[string]bool, specs planSpecs, fresh map[string]*workerConnection, stale map[string]string) (bool, error) {
 	if err := h.schedulingError(ctx); err != nil {
 		return false, err
 	}
+	generation := h.capacityPass.Add(1)
 	runs, err := h.store.ListRunsByStatus(ctx, domain.RunStatusQueued)
-	if err != nil || len(runs) == 0 {
+	if err != nil {
 		return false, err
 	}
+	// The full queue is authoritative for exits, even when this pass has
+	// excluded some of its runs. Older observations cannot replace it.
+	h.capacityMu.Lock()
+	if generation > h.lastCapacityPass {
+		h.lastCapacityPass = generation
+		if len(h.capacityReasons) > 0 {
+			live := make(map[string]bool, len(runs))
+			for _, r := range runs {
+				live[r.ID] = true
+			}
+			maps.DeleteFunc(h.capacityReasons, func(id, _ string) bool { return !live[id] })
+		}
+	}
+	h.capacityMu.Unlock()
 	runIDs := make([]string, 0, len(runs))
-	var planIDs []string
+	var planIDs, expIDs []string
+	seenPlans, seenExps := make(map[string]bool), make(map[string]bool)
 	for _, run := range runs {
 		if excluded[run.ID] {
 			continue
 		}
 		runIDs = append(runIDs, run.ID)
-		if run.CreatedByPlanID != "" {
+		if len(run.DatasetManifests) > 0 && !seenExps[run.ExperimentID] {
+			expIDs = append(expIDs, run.ExperimentID)
+			seenExps[run.ExperimentID] = true
+		}
+		if run.CreatedByPlanID != "" && !seenPlans[run.CreatedByPlanID] {
+			seenPlans[run.CreatedByPlanID] = true
 			planIDs = append(planIDs, run.CreatedByPlanID)
 		}
 	}
 	if len(runIDs) == 0 {
 		return false, nil
 	}
+	exps := make(passExperiments)
+	h.preloadExperiments(ctx, exps, expIDs)
 	var plans map[string]domain.Plan
 	if len(planIDs) > 0 {
 		plans, err = h.store.GetPlansByIDs(ctx, planIDs)
@@ -238,8 +369,14 @@ func (h *Hub) dispatchQueued(ctx context.Context, excluded map[string]bool, spec
 	exclude := func(id string, err error) {
 		excluded[id] = true
 		if err != nil {
-			dispatchErr = errors.Join(dispatchErr, fmt.Errorf("schedule run %s: %w", id, err))
+			dispatchErr = errors.Join(dispatchErr, &schedulingFailure{runID: id, cause: fmt.Errorf("schedule run %s: %w", id, err)})
 		}
+	}
+	blocked := func(run domain.Run, err error) {
+		if err != nil {
+			err = errors.Join(err, h.diagnose(ctx, run, "run_dispatch_blocked", err.Error()))
+		}
+		exclude(run.ID, err)
 	}
 runsLoop:
 	for _, run := range runs {
@@ -249,39 +386,30 @@ runsLoop:
 		if excluded[run.ID] {
 			continue
 		}
+
 		var plan domain.Plan
 		var meta runMetadata
 		if run.CreatedByPlanID != "" {
 			plan = plans[run.CreatedByPlanID]
 			if plan.ID == "" {
-				exclude(run.ID, fmt.Errorf("%w: plan %s", domain.ErrNotFound, run.CreatedByPlanID))
+				blocked(run, fmt.Errorf("%w: plan %s", domain.ErrNotFound, run.CreatedByPlanID))
 				continue
 			}
 			if plan.Status != domain.PlanStatusActive {
 				active, err := h.hasActivePlanSlot(ctx, run.ID)
 				if err != nil {
-					exclude(run.ID, err)
+					blocked(run, err)
 					continue
 				}
 				if !active {
 					continue
 				}
 			}
-			meta, err = h.runMetadataForPass(ctx, run, plan, specs)
-			if err != nil {
-				exclude(run.ID, err)
-				continue
-			}
-		} else {
-			var known bool
-			meta, known, err = h.loadRunMetadata(run.ID)
-			if err != nil {
-				exclude(run.ID, err)
-				continue
-			}
-			if !known {
-				continue
-			}
+		}
+		meta, err = h.dispatchMetadata(ctx, run, plan, specs)
+		if err != nil {
+			blocked(run, err)
+			continue
 		}
 		if meta.GPUMemoryMiB == 0 {
 			meta.GPUMemoryMiB = run.GPUMemoryMiB
@@ -290,13 +418,13 @@ runsLoop:
 		q := scheduler.QueuedRun{
 			Run: run, GPUsRequired: meta.GPUsRequired, AllowedNodes: meta.AllowedNodes,
 			GPUMemoryMiB: meta.GPUMemoryMiB, GPUPacking: meta.GPUPacking,
-			LocalOnly: run.Scope == domain.RunScopePlan,
+			LocalOnly: meta.planScoped,
 		}
 		for _, dep := range deps {
 			if meta.PreferSameNodeForDeps {
 				up, ok := upstream[dep.DependsOnRunID]
 				if !ok {
-					exclude(run.ID, fmt.Errorf("%w: upstream run %s", domain.ErrNotFound, dep.DependsOnRunID))
+					blocked(run, fmt.Errorf("%w: upstream run %s", domain.ErrNotFound, dep.DependsOnRunID))
 					continue runsLoop
 				}
 				if up.NodeID != "" && !slices.Contains(q.PreferredNodeIDs, up.NodeID) {
@@ -309,14 +437,14 @@ runsLoop:
 			}
 			q.RequiredArtifactSHAs = append(q.RequiredArtifactSHAs, sha)
 		}
-		sources, err := h.runAssetSources(ctx, run, meta, deps)
+		sources, err := h.runAssetSources(ctx, run, meta, deps, exps)
 		if err != nil {
-			exclude(run.ID, err)
+			blocked(run, err)
 			continue
 		}
 		q.RequiredAssets = orderedAssetKeys(sources)
 		maps.Copy(allSources, sources)
-		pending[run.ID] = queuedDispatch{run: run, meta: meta, deps: deps, sources: sources}
+		pending[run.ID] = queuedDispatch{run: run, meta: meta, deps: deps, sources: sources, experiments: exps, specs: specs}
 		queued = append(queued, q)
 	}
 	if err := h.schedulingError(ctx); err != nil {
@@ -328,14 +456,14 @@ runsLoop:
 
 	nodesByID, snapshots, err := h.placementSnapshots(ctx, locations, allSources, fresh)
 	if err != nil {
-		return false, errors.Join(dispatchErr, err)
+		return false, errors.Join(dispatchErr, &schedulingFailure{cause: fmt.Errorf("placement snapshots: %w", err)})
 	}
 	capacity := snapshots
 	if fresh != nil {
 		capacity = capacitySnapshots(slices.Collect(maps.Values(nodesByID)))
 	}
-	if err := h.reportCapacity(ctx, queued, capacity); err != nil {
-		dispatchErr = errors.Join(dispatchErr, err)
+	if err := h.reportCapacity(ctx, generation, queued, capacity); err != nil {
+		dispatchErr = errors.Join(dispatchErr, &schedulingFailure{cause: fmt.Errorf("report capacity: %w", err)})
 	}
 	// Only assignment retries need the updated reservations. PlanPrepare applies
 	// the successful assignments itself against the original snapshots.
@@ -345,6 +473,24 @@ runsLoop:
 		snapshotIdx[s.Node.ID] = i
 		dispatchNodes[i].GPUAllocations = maps.Clone(s.GPUAllocations)
 	}
+	// Retry a stale placement once, on a different eligible node and a fresh
+	// snapshot. Do not change capacity diagnostics or relax the original pool.
+	for i, q := range queued {
+		if id := stale[q.Run.ID]; id != "" {
+			var alternatives []string
+			for _, snap := range snapshots {
+				if snap.Node.ID != id && q.Eligible(snap, scheduler.AssignOptions{}) {
+					alternatives = append(alternatives, snap.Node.ID)
+				}
+			}
+			if len(alternatives) == 0 {
+				excluded[q.Run.ID] = true
+				continue
+			}
+			queued[i].AllowedNodes = alternatives
+		}
+	}
+	refresh := false
 	var assigned []scheduler.Assignment
 	opts := scheduler.AssignOptions{}
 	for {
@@ -362,15 +508,35 @@ runsLoop:
 			break
 		}
 		retryRemaining := false
-		starts := make([]bool, len(assignments))
+		expIDs = expIDs[:0]
+		for _, a := range assignments {
+			id := pending[a.RunID].run.ExperimentID
+			if !seenExps[id] {
+				expIDs = append(expIDs, id)
+				seenExps[id] = true
+			}
+		}
+		h.preloadExperiments(ctx, exps, expIDs)
+		outcomes := make([]dispatchOutcome, len(assignments))
 		errs := make([]error, len(assignments))
 		parallelFor(len(assignments), func(i int) {
 			a := assignments[i]
-			starts[i], errs[i] = h.scheduleDispatch(ctx, a, nodesByID[a.NodeID], pending[a.RunID], locations, nodesByID, fresh[a.NodeID])
+			outcomes[i], errs[i] = h.scheduleDispatch(ctx, a, nodesByID[a.NodeID], pending[a.RunID], locations, nodesByID, fresh[a.NodeID])
 		})
 		for i, a := range assignments {
-			exclude(a.RunID, errs[i])
-			if starts[i] {
+			if outcomes[i] == dispatchStale && stale[a.RunID] == "" {
+				stale[a.RunID] = a.NodeID
+				refresh = true
+				continue
+			}
+			if outcomes[i] == dispatchBlocked {
+				blocked(pending[a.RunID].run, errs[i])
+			} else {
+				exclude(a.RunID, errs[i])
+			}
+			if outcomes[i] == dispatchStarted {
+				delete(stale, a.RunID)
+				h.clearDiagnostic(a.RunID, "run_dispatch_blocked")
 				assigned = append(assigned, a)
 				idx := snapshotIdx[a.NodeID]
 				if len(a.GPUIDs) > 0 {
@@ -384,6 +550,9 @@ runsLoop:
 				retryRemaining = true
 			}
 		}
+		if refresh {
+			return true, dispatchErr
+		}
 		if !retryRemaining || h.schedulingError(ctx) != nil {
 			break
 		}
@@ -393,6 +562,11 @@ runsLoop:
 	}
 	for i := range snapshots {
 		snapshots[i].PreparingAssets = h.prep.Preparing(snapshots[i].Node.ID)
+	}
+	// Never prepare on an alternative selected for immediate fallback.
+	// Successful retries remain in the queue for VRAM accounting only.
+	if len(stale) > 0 {
+		queued = slices.DeleteFunc(queued, func(q scheduler.QueuedRun) bool { return stale[q.Run.ID] != "" })
 	}
 	preparing := h.prepareCandidates(queued, snapshots)
 	for _, req := range scheduler.PlanPrepare(preparing, snapshots, assigned, opts) {
@@ -405,11 +579,15 @@ runsLoop:
 			if err := h.schedulingError(ctx); err != nil {
 				return len(assigned) > 0, errors.Join(dispatchErr, err)
 			}
-			if err := h.prep.reportBlocked(ctx, q.run, prepareKey{node.ID, key}); err != nil {
+			src := q.sources[key]
+			// Only the readiness test cares about artifact identity. Preparation
+			// and its backoff still share one transfer per worker and digest.
+			key = key.TransferKey()
+			if err := h.prep.reportBlocked(ctx, q.run, preparationKey(node, key, src), failureKey(node, key, src)); err != nil {
 				exclude(req.RunID, err)
 				break
 			}
-			h.prep.Start(node, key, q.sources[key])
+			h.prep.Start(node, key, src)
 		}
 	}
 	return len(assigned) > 0, dispatchErr
@@ -426,12 +604,7 @@ func (h *Hub) prepareCandidates(queued []scheduler.QueuedRun, snapshots []schedu
 		var compatible []string
 		for _, snapshot := range snapshots {
 			node := snapshot.Node
-			if (run.LocalOnly && node.Mode != domain.NodeModeLocal) || len(snapshot.GPUs) < run.GPUsRequired ||
-				((snapshot.RAMAvailKnown || snapshot.RAMAvailMiB != 0) && snapshot.RAMAvailMiB < domain.DefaultMinRAMAvailMiB) {
-				continue
-			}
-			if len(run.AllowedNodes) > 0 && !slices.Contains(run.AllowedNodes, "auto") &&
-				!slices.Contains(run.AllowedNodes, node.Name) && !slices.Contains(run.AllowedNodes, node.ID) {
+			if !run.Eligible(snapshot, scheduler.AssignOptions{}) {
 				continue
 			}
 			if !modern[node.ID] && slices.ContainsFunc(run.RequiredAssets, func(key scheduler.AssetKey) bool {
@@ -484,7 +657,7 @@ func (h *Hub) nodeSnapshot(ctx context.Context, node domain.Node, nodes map[stri
 	snapshot.PreparingAssets = h.prep.Preparing(node.ID)
 	snapshot.ReadyAssets = index.ready(node.Mode == domain.NodeModeLocal, h.workerVersion(node, nil) != "", snapshot.PreparingAssets, sources)
 	for key := range sources {
-		if key.Kind == scheduler.AssetKindArtifact && artifactRef(node, nodes, locations[key.ID]) != "" {
+		if key.Kind == scheduler.AssetKindArtifact && h.directArtifactRef(ctx, node, nodes, locations[key.ID], key.ArtifactID, sources[key].fileName, key.ID) != "" {
 			snapshot.ReadyAssets[key] = true
 		}
 	}
@@ -496,7 +669,7 @@ func (h *Hub) nodeSnapshot(ctx context.Context, node domain.Node, nodes map[stri
 			}
 		}
 	}
-	active, err := h.store.ListActiveRunsByNode(ctx, node.ID)
+	active, err := h.store.ListNodeReservations(ctx, node.ID)
 	if err != nil {
 		return snapshot, err
 	}
@@ -529,8 +702,12 @@ func reserveGPU(allocations map[string]scheduler.GPUAllocation, id string, memor
 func gpuAllocations(gpus []transport.GPUInfo, active []domain.Run) map[string]scheduler.GPUAllocation {
 	allocations := make(map[string]scheduler.GPUAllocation)
 	for _, run := range active {
+		memory := run.GPUMemoryMiB
+		if run.Status == domain.RunStatusLost {
+			memory = 0 // Unknown live usage fences even shared GPUs.
+		}
 		for _, id := range run.GPUIDs {
-			reserveGPU(allocations, id, run.GPUMemoryMiB)
+			reserveGPU(allocations, id, memory)
 		}
 	}
 	for _, gpu := range gpus {
@@ -650,7 +827,7 @@ func (index workerCacheIndex) ready(local, modern bool, preparing map[scheduler.
 		case scheduler.AssetKindDataset:
 			ready[key] = local || (modern && !preparing[key] && index.datasets[key])
 		case scheduler.AssetKindArtifact:
-			ready[key] = modern && !preparing[key] && index.blobs[key.ID]
+			ready[key] = modern && !preparing[key.TransferKey()] && index.blobs[key.ID]
 		}
 	}
 	return ready
@@ -721,76 +898,150 @@ func gpuSnapshot(gpu transport.GPUInfo) scheduler.NodeGPU {
 	}
 }
 
-func (h *Hub) scheduleDispatch(ctx context.Context, a scheduler.Assignment, node domain.Node, q queuedDispatch, locations map[string][]domain.ArtifactLocation, nodes map[string]domain.Node, expected *workerConnection) (bool, error) {
-	if err := h.schedulingError(ctx); err != nil {
+type dispatchOutcome uint8
+
+const (
+	dispatchBlocked dispatchOutcome = iota
+	dispatchStale
+	dispatchTaken
+	dispatchStarted
+)
+
+func livePlacement(node, selected domain.Node, meta runMetadata, localOnly bool) (bool, error) {
+	var host transport.HostResources
+	if len(node.Resources) > 0 {
+		if err := json.Unmarshal(node.Resources, &host); err != nil {
+			return false, fmt.Errorf("node %s probe resources: %w", node.Name, err)
+		}
+	}
+	q := scheduler.QueuedRun{AllowedNodes: meta.AllowedNodes, LocalOnly: localOnly, GPUsRequired: meta.GPUsRequired, GPUMemoryMiB: meta.GPUMemoryMiB}
+	snap := scheduler.NodeSnapshot{Node: node, RAMAvailKnown: host.RAMAvailKnown, RAMAvailMiB: host.RAMAvailMiB}
+	if q.GPUsRequired > 0 {
+		var gpus []transport.GPUInfo
+		if err := json.Unmarshal(node.GPUs, &gpus); err != nil {
+			return false, fmt.Errorf("node %s probe GPUs: %w", node.Name, err)
+		}
+		// Utilization and used memory are ranking telemetry. A probe only
+		// invalidates a selection if the GPU layout or eligibility changed.
+		if !bytes.Equal(node.GPUs, selected.GPUs) {
+			var before []transport.GPUInfo
+			if err := json.Unmarshal(selected.GPUs, &before); err != nil {
+				return false, fmt.Errorf("node %s selected GPUs: %w", node.Name, err)
+			}
+			if !slices.EqualFunc(before, gpus, func(a, b transport.GPUInfo) bool {
+				return a.Index == b.Index && a.UUID == b.UUID && a.VRAMTotalMiB == b.VRAMTotalMiB &&
+					(len(a.ExternalComputePIDs) == 0) == (len(b.ExternalComputePIDs) == 0)
+			}) {
+				return false, nil
+			}
+		}
+		for _, gpu := range gpus {
+			snap.GPUs = append(snap.GPUs, gpuSnapshot(gpu))
+		}
+	}
+	return q.Eligible(snap, scheduler.AssignOptions{}), nil
+}
+
+func (h *Hub) prepareAndVerifyLocal(ctx context.Context, worker *workerConnection, node domain.Node, run domain.Run, meta runMetadata) (bool, error) {
+	if err := h.prepareLocalRunAssets(ctx, worker, node, run.CodeTreeHash, baseWeightRefs(run), false); err != nil {
 		return false, err
+	}
+	return h.verifyLocalDatasets(ctx, node, run, meta)
+}
+
+func (h *Hub) scheduleDispatch(ctx context.Context, a scheduler.Assignment, node domain.Node, q queuedDispatch, locations map[string][]domain.ArtifactLocation, nodes map[string]domain.Node, expected *workerConnection) (dispatchOutcome, error) {
+	if err := h.schedulingError(ctx); err != nil {
+		return dispatchBlocked, err
 	}
 	run := q.run
 	spec, err := h.buildDispatchSpec(ctx, run, node, q, locations, nodes)
 	if err != nil {
-		return false, err
+		return dispatchBlocked, err
 	}
 	if err := h.schedulingError(ctx); err != nil {
-		return false, err
+		return dispatchBlocked, err
 	}
 	worker, err := h.workerFor(ctx, node)
 	if err != nil {
-		return false, err
+		// Only a confirmed endpoint change is a placement miss. Keep factory
+		// errors (including ErrNotFound from the Worker) attached to this run.
+		current, readErr := h.store.GetNodeByID(ctx, node.ID)
+		if errors.Is(readErr, domain.ErrNotFound) || readErr == nil && !sameWorkerEndpoint(current, node) {
+			return dispatchStale, nil
+		}
+		return dispatchBlocked, errors.Join(err, readErr)
 	}
 	if err := h.schedulingError(ctx); err != nil {
-		return false, err
+		return dispatchBlocked, err
 	}
 	var beforeUpload transport.WorkerCacheSummary
 	if node.Mode == domain.NodeModeLocal {
 		beforeUpload = h.registry.cache(worker)
-		if err := h.prepareLocalRunAssets(ctx, worker, node, run.CodeTreeHash, spec.BaseWeights, false); err != nil {
-			return false, err
-		}
-		if ok, err := h.verifyLocalDatasets(ctx, node, run, q.meta); err != nil || !ok {
-			return false, err
+		if ok, err := h.prepareAndVerifyLocal(ctx, worker, node, run, q.meta); err != nil || !ok {
+			return dispatchBlocked, err
 		}
 	}
 	h.reconcileMu.Lock()
 	defer h.reconcileMu.Unlock()
 	if err := h.schedulingError(ctx); err != nil {
-		return false, err
+		return dispatchBlocked, err
 	}
 	current, err := h.store.GetNodeByID(ctx, node.ID)
+	if errors.Is(err, domain.ErrNotFound) {
+		return dispatchStale, nil
+	}
 	if err != nil {
-		return false, err
+		return dispatchBlocked, err
+	}
+	eligible, err := livePlacement(current, node, q.meta, q.meta.planScoped)
+	if err != nil {
+		return dispatchBlocked, err
 	}
 	connected := h.registry.current(node.ID) == worker
-	if !connected || (expected != nil && expected != worker) || !sameWorkerEndpoint(current, node) || current.Status != domain.NodeStatusOnline || string(current.GPUs) != string(node.GPUs) || current.InstanceID != node.InstanceID {
-		return false, nil
+	if !eligible || !connected || (expected != nil && expected != worker) || !sameWorkerEndpoint(current, node) || current.InstanceID != node.InstanceID {
+		return dispatchStale, nil
 	}
 	ready, err := h.dispatchReadyLocked(current, worker, beforeUpload, spec, q.sources)
-	if err != nil || !ready {
-		return false, err
+	if err != nil {
+		return dispatchBlocked, err
+	}
+	if !ready {
+		return dispatchStale, nil
 	}
 	if run.CreatedByPlanID != "" {
 		active, err := h.hasActivePlanSlot(ctx, run.ID)
-		if err != nil || !active {
-			return false, err
+		if err != nil {
+			return dispatchBlocked, err
+		}
+		if !active {
+			return dispatchTaken, nil
 		}
 	}
 	run, err = h.assignRunLocked(ctx, run.ID, current, a.GPUIDs, q.meta.GPUMemoryMiB)
 	if errors.Is(err, domain.ErrConflict) {
-		return false, nil
+		latest, readErr := h.store.GetRunByID(ctx, a.RunID)
+		if readErr != nil {
+			return dispatchBlocked, errors.Join(err, readErr)
+		}
+		if latest.Status != domain.RunStatusQueued {
+			return dispatchTaken, nil
+		}
+		return dispatchStale, nil
 	}
 	if err != nil {
-		return false, err
+		return dispatchBlocked, err
 	}
 
 	spec.GPUIDs = run.GPUIDs
 	_, err = h.dispatchRunLocked(ctx, worker, current, run, spec, false)
-	return true, err
+	return dispatchStarted, err
 }
 
 // dispatchReadyLocked requires h.reconcileMu.Lock.
 func (h *Hub) dispatchReadyLocked(current domain.Node, worker *workerConnection, beforeUpload transport.WorkerCacheSummary, spec transport.RunSpec, sources map[scheduler.AssetKey]assetSource) (bool, error) {
 	// A probe on the same connection can invalidate inputs during upload.
 	// Match dispatchRunLocked's version guard before reserving GPUs.
-	if (spec.EnvHash != "" || len(spec.DatasetRefs) > 0 || len(spec.RefBlobs) > 0) && h.workerVersion(current, worker) == "" {
+	if !h.supportsSpec(current, worker, spec) {
 		return false, nil
 	}
 	var cache transport.WorkerCacheSummary
@@ -854,8 +1105,9 @@ func (h *Hub) dispatchReadyLocked(current domain.Node, worker *workerConnection,
 	}
 	// Path-backed references were resolved outside the lock. Only blob
 	// references depend on the Worker's current artifact cache.
+	preparing := h.prep.Preparing(current.ID)
 	for _, ref := range spec.RefBlobs {
-		if !ready[scheduler.AssetKey{Kind: scheduler.AssetKindArtifact, ID: ref.SHA256}] {
+		if !index.blobs[ref.SHA256] || preparing[scheduler.AssetKey{Kind: scheduler.AssetKindArtifact, ID: ref.SHA256}] {
 			return false, nil
 		}
 	}
@@ -863,7 +1115,7 @@ func (h *Hub) dispatchReadyLocked(current domain.Node, worker *workerConnection,
 }
 
 func (h *Hub) buildDispatchSpec(ctx context.Context, run domain.Run, node domain.Node, q queuedDispatch, locations map[string][]domain.ArtifactLocation, nodes map[string]domain.Node) (transport.RunSpec, error) {
-	exp, err := h.store.GetExperimentByID(ctx, run.ExperimentID)
+	exp, err := h.passExperiment(ctx, q.experiments, run.ExperimentID)
 	if err != nil {
 		return transport.RunSpec{}, err
 	}
@@ -877,7 +1129,7 @@ func (h *Hub) buildDispatchSpec(ctx context.Context, run domain.Run, node domain
 	}
 
 	if q.sources == nil {
-		q.sources, err = h.runAssetSources(ctx, run, q.meta, q.deps)
+		q.sources, err = h.runAssetSources(ctx, run, q.meta, q.deps, passExperiments{exp.ID: exp})
 		if err != nil {
 			return transport.RunSpec{}, err
 		}
@@ -906,8 +1158,16 @@ func (h *Hub) buildDispatchSpec(ctx context.Context, run domain.Run, node domain
 			continue
 		}
 		alias := strings.ToUpper(dep.Alias)
-		if path := artifactRef(node, nodes, locations[dep.ArtifactSHA256]); path != "" {
+		in, external := q.meta.external[dep.Alias]
+		if path := h.directArtifactRef(ctx, node, nodes, locations[dep.ArtifactSHA256], in.ArtifactID, in.FileName, dep.ArtifactSHA256); path != "" {
 			q.meta.Spec.Refs[alias] = path
+			continue
+		}
+		if external {
+			if q.meta.Spec.RefBlobs == nil {
+				q.meta.Spec.RefBlobs = make(map[string]transport.BlobRef)
+			}
+			q.meta.Spec.RefBlobs[alias] = transport.BlobRef{Name: in.FileName, SHA256: in.SHA256}
 			continue
 		}
 		blobDeps = append(blobDeps, dep)
@@ -928,8 +1188,12 @@ func (h *Hub) buildDispatchSpec(ctx context.Context, run domain.Run, node domain
 		}
 		q.meta.Spec.RefBlobs[alias] = ref
 	}
-	if run.Scope == domain.RunScopePlan {
-		q.meta.Spec.UpstreamManifestPath, err = h.writeUpstreamManifest(ctx, run, q.deps)
+	if q.meta.planScoped {
+		manifest, err := h.upstreamManifest(ctx, run, q.deps, q.specs)
+		if err != nil {
+			return transport.RunSpec{}, err
+		}
+		q.meta.Spec.UpstreamManifestPath, err = h.saveUpstreamManifest(run.ID, manifest)
 		if err != nil {
 			return transport.RunSpec{}, err
 		}
@@ -937,11 +1201,7 @@ func (h *Hub) buildDispatchSpec(ctx context.Context, run domain.Run, node domain
 	return makeRunSpec(run, exp.Name, variantName, node, q.meta, q.sources)
 }
 
-func (h *Hub) rebuildDispatchSpec(ctx context.Context, run domain.Run, node domain.Node) (transport.RunSpec, error) {
-	meta, err := h.runMetadata(ctx, run, domain.Plan{})
-	if err != nil {
-		return transport.RunSpec{}, err
-	}
+func (h *Hub) rebuildDispatchWithMetadata(ctx context.Context, run domain.Run, node domain.Node, meta runMetadata, specs planSpecs, exps passExperiments) (transport.RunSpec, error) {
 	deps, err := h.store.ListRunDeps(ctx, run.ID)
 	if err != nil {
 		return transport.RunSpec{}, err
@@ -969,7 +1229,31 @@ func (h *Hub) rebuildDispatchSpec(ctx context.Context, run domain.Run, node doma
 			nodes[n.ID] = n
 		}
 	}
-	return h.buildDispatchSpec(ctx, run, node, queuedDispatch{meta: meta, deps: deps}, locations, nodes)
+	return h.buildDispatchSpec(ctx, run, node, queuedDispatch{meta: meta, deps: deps, specs: specs, experiments: exps}, locations, nodes)
+}
+
+// A digest cache is interchangeable across aliases. A direct reference
+// must name the exact producer file. Use this rule for placement and dispatch.
+func (h *Hub) directArtifactRef(ctx context.Context, node domain.Node, nodes map[string]domain.Node, copies []domain.ArtifactLocation, artifactID, fileName, sha string) string {
+	if artifactID == "" {
+		return artifactRef(node, nodes, copies)
+	}
+	for _, kind := range []domain.ArtifactLocationKind{domain.ArtifactLocationKindHub, domain.ArtifactLocationKindWorker} {
+		for _, loc := range copies {
+			if loc.ArtifactID != artifactID || loc.LocationKind != kind || filepath.Base(loc.AbsPath) != fileName {
+				continue
+			}
+			if path := artifactRef(node, nodes, []domain.ArtifactLocation{loc}); path != "" {
+				if node.Mode == domain.NodeModeLocal {
+					if hash, err := h.checkpointFile(ctx, path, true); err != nil || hash.digest != sha {
+						continue
+					}
+				}
+				return path
+			}
+		}
+	}
+	return ""
 }
 
 func artifactRef(node domain.Node, nodes map[string]domain.Node, locations []domain.ArtifactLocation) string {
@@ -1000,14 +1284,6 @@ func artifactRef(node domain.Node, nodes map[string]domain.Node, locations []dom
 	return sharedPath
 }
 
-func (h *Hub) writeUpstreamManifest(ctx context.Context, run domain.Run, deps []domain.RunDep) (string, error) {
-	manifest, err := h.buildUpstreamManifest(ctx, run, deps)
-	if err != nil {
-		return "", err
-	}
-	return h.saveUpstreamManifest(run.ID, manifest)
-}
-
 func (h *Hub) saveUpstreamManifest(id string, manifest domain.UpstreamManifest) (string, error) {
 	runsDir := filepath.Join(h.cfg.HubHome, "runs")
 	dir := filepath.Join(runsDir, id)
@@ -1026,18 +1302,21 @@ func (h *Hub) saveUpstreamManifest(id string, manifest domain.UpstreamManifest) 
 	return path, os.Rename(file.Name(), path)
 }
 
-func (h *Hub) buildUpstreamManifest(ctx context.Context, run domain.Run, deps []domain.RunDep) (domain.UpstreamManifest, error) {
+func (h *Hub) upstreamManifest(ctx context.Context, run domain.Run, deps []domain.RunDep, specs planSpecs) (domain.UpstreamManifest, error) {
 	manifest := domain.UpstreamManifest{
 		PlanID: run.CreatedByPlanID, ExperimentID: run.ExperimentID, StepName: run.StepName,
 		Entries: []domain.UpstreamManifestEntry{},
 	}
-	plan, err := h.store.GetPlanByID(ctx, run.CreatedByPlanID)
-	if err != nil {
-		return manifest, err
-	}
-	saved, err := decodeSavedPlanSpec(plan)
-	if err != nil {
-		return manifest, err
+	saved, ok := specs[run.CreatedByPlanID]
+	if !ok {
+		plan, err := h.store.GetPlanByID(ctx, run.CreatedByPlanID)
+		if err != nil {
+			return manifest, err
+		}
+		saved, err = decodeSavedPlanSpec(plan)
+		if err != nil {
+			return manifest, err
+		}
 	}
 	slots, err := h.store.ListPlanSlots(ctx, run.CreatedByPlanID)
 	if err != nil {
@@ -1116,6 +1395,12 @@ func (h *Hub) buildUpstreamManifest(ctx context.Context, run domain.Run, deps []
 				return manifest, err
 			}
 		}
+		if saved.Scratch && slot.Scope == domain.PlanSlotScopeMatrix && up.BaseVariantID != "" {
+			if base, ok := saved.Variants[up.BaseVariantID]; ok {
+				rev := base.Revision
+				entry.VariantID, entry.VariantRevision, entry.VariantName = base.ID, &rev, base.Name
+			}
+		}
 		if up.VariantID != "" {
 			v, ok := variants[up.VariantID]
 			if !ok {
@@ -1130,14 +1415,6 @@ func (h *Hub) buildUpstreamManifest(ctx context.Context, run domain.Run, deps []
 	}
 
 	return manifest, nil
-}
-
-func (h *Hub) addCollectedManifestPaths(ctx context.Context, entry *domain.UpstreamManifestEntry) error {
-	artifacts, err := h.readUpstreamArtifacts(ctx, []string{entry.RunID})
-	if err != nil {
-		return err
-	}
-	return h.collectManifestPaths(entry, artifacts)
 }
 
 func (h *Hub) collectManifestPaths(entry *domain.UpstreamManifestEntry, artifacts upstreamArtifacts) error {
@@ -1289,9 +1566,10 @@ func (h *Hub) capacityWarnings(ctx context.Context, runs []domain.Run) []string 
 		}
 		meta, err := h.readRunMetadata(ctx, run, plan, specs, false)
 		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("run %s: %v", run.ID, err))
 			continue
 		}
-		q := scheduler.QueuedRun{Run: run, GPUsRequired: meta.GPUsRequired, GPUMemoryMiB: meta.GPUMemoryMiB, AllowedNodes: meta.AllowedNodes, LocalOnly: run.Scope == domain.RunScopePlan}
+		q := scheduler.QueuedRun{Run: run, GPUsRequired: meta.GPUsRequired, GPUMemoryMiB: meta.GPUMemoryMiB, AllowedNodes: meta.AllowedNodes, LocalOnly: meta.planScoped}
 		if q.GPUMemoryMiB == 0 {
 			q.GPUMemoryMiB = run.GPUMemoryMiB
 		}
@@ -1302,14 +1580,23 @@ func (h *Hub) capacityWarnings(ctx context.Context, runs []domain.Run) []string 
 	return warnings
 }
 
-func (h *Hub) reportCapacity(ctx context.Context, queued []scheduler.QueuedRun, snapshots []scheduler.NodeSnapshot) error {
+func (h *Hub) reportCapacity(ctx context.Context, generation uint64, queued []scheduler.QueuedRun, snapshots []scheduler.NodeSnapshot) error {
 	h.capacityMu.Lock()
 	defer h.capacityMu.Unlock()
-	next := make(map[string]string)
+	if generation < h.lastCapacityPass {
+		return nil
+	}
+	h.lastCapacityPass = generation
+	// Omitted runs can be excluded by this pass. Only discard a remembered reason
+	// on observed recovery or when the ledger confirms that the run left the queue.
+	if h.capacityReasons == nil {
+		h.capacityReasons = make(map[string]string)
+	}
 	var result error
 	for _, q := range queued {
 		reason := q.CapacityReason(snapshots)
 		if reason == "" {
+			delete(h.capacityReasons, q.Run.ID)
 			continue
 		}
 		if h.capacityReasons[q.Run.ID] != reason {
@@ -1319,8 +1606,8 @@ func (h *Hub) reportCapacity(ctx context.Context, queued []scheduler.QueuedRun, 
 				continue
 			}
 		}
-		next[q.Run.ID] = reason
+		h.capacityReasons[q.Run.ID] = reason
 	}
-	h.capacityReasons = next
+
 	return result
 }

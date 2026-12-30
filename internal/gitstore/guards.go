@@ -77,7 +77,7 @@ func (g *worktreeGuardState) checkPath(ctx context.Context, path string, untrack
 			g.dirFS = os.DirFS(g.repo)
 		}
 		// Snapshots must be portable across extraction directories and hosts,
-		// so absolute symlinks are rejected consistently with ExtractTreeTar.
+		// so reject absolute symlinks even when they point inside this worktree.
 		if err := domain.CheckConfinedSymlink(path, target, domain.FSLinkReader(g.dirFS)); err != nil {
 			if errors.Is(err, domain.ErrSymlinkEscapesRepo) {
 				return false, &domain.SnapshotGuardError{Kind: domain.ErrSymlinkEscapesRepo, Path: path, Detail: target}
@@ -133,34 +133,10 @@ func (g *worktreeGuardState) checkUntrackedSize(path string, size int64) error {
 	return nil
 }
 
-func snapshotPaths(ctx context.Context, repo string, opts domain.SnapshotOptions) ([]string, error) {
-	return snapshotPathsWithTrackedAndNested(ctx, repo, opts, nil, nil, false)
-}
-
-func snapshotPathsWithTrackedAndNested(ctx context.Context, repo string, opts domain.SnapshotOptions, tracked map[string]struct{}, nestedErr error, nestedChecked bool) ([]string, error) {
+func snapshotPathsWithTrackedAndNested(ctx context.Context, repo string, opts domain.SnapshotOptions, tracked map[string]struct{}, nestedErr error) ([]string, error) {
 	paths := make(map[string]bool) // The value marks an untracked path.
-	if tracked != nil {
-		for path := range tracked {
-			paths[path] = false
-		}
-	} else {
-		staged, err := runGit(sourceCommand(ctx, repo, "ls-files", "--stage", "-z"), nil)
-		if err != nil {
-			return nil, err
-		}
-		for entry := range strings.SplitSeq(strings.TrimSuffix(string(staged), "\x00"), "\x00") {
-			if entry == "" {
-				continue
-			}
-			header, path, ok := strings.Cut(entry, "\t")
-			if !ok {
-				return nil, fmt.Errorf("invalid git ls-files entry %q", entry)
-			}
-			if strings.HasPrefix(header, "160000 ") {
-				return nil, submoduleGuard(path)
-			}
-			paths[path] = false
-		}
+	for path := range tracked {
+		paths[path] = false
 	}
 	untracked, err := runGit(sourceCommand(ctx, repo, "ls-files", "--others", "--exclude-standard", "-z"), nil)
 	if err != nil {
@@ -177,14 +153,8 @@ func snapshotPathsWithTrackedAndNested(ctx context.Context, repo string, opts do
 			paths[path] = true
 		}
 	}
-	if nestedChecked {
-		if nestedErr != nil {
-			return nil, nestedErr
-		}
-	} else {
-		if err := checkNestedRepos(ctx, repo); err != nil {
-			return nil, err
-		}
+	if nestedErr != nil {
+		return nil, nestedErr
 	}
 
 	sorted := make([]string, 0, len(paths))
@@ -554,20 +524,14 @@ func (s *Store) checkGitmodulesBlobOID(ctx context.Context, oid, path string) er
 }
 
 // A tracked path below a directory replaced with a symlink is a deletion.
-func worktreeFile(repo, path string) (os.FileInfo, error) {
-	return worktreeFileCached(repo, path, nil)
-}
-
 func worktreeFileCached(repo, path string, dirValid map[string]bool) (os.FileInfo, error) {
 	if lastSlash := strings.LastIndexByte(path, '/'); lastSlash >= 0 {
 		parent := path[:lastSlash]
-		if dirValid != nil {
-			if valid, ok := dirValid[parent]; ok {
-				if !valid {
-					return nil, nil
-				}
-				goto leaf
+		if valid, ok := dirValid[parent]; ok {
+			if !valid {
+				return nil, nil
 			}
+			goto leaf
 		}
 		offset := 0
 		for {
@@ -578,40 +542,32 @@ func worktreeFileCached(repo, path string, dirValid map[string]bool) (os.FileInf
 			} else {
 				prefix = parent[:offset+idx]
 			}
-			if dirValid != nil {
-				if valid, ok := dirValid[prefix]; ok {
-					if !valid {
-						dirValid[parent] = false
-						return nil, nil
-					}
-					if idx < 0 {
-						break
-					}
-					offset += idx + 1
-					continue
+			if valid, ok := dirValid[prefix]; ok {
+				if !valid {
+					dirValid[parent] = false
+					return nil, nil
 				}
+				if idx < 0 {
+					break
+				}
+				offset += idx + 1
+				continue
 			}
 			info, err := os.Lstat(filepath.Join(repo, filepath.FromSlash(prefix)))
 			if errors.Is(err, os.ErrNotExist) {
-				if dirValid != nil {
-					dirValid[prefix] = false
-					dirValid[parent] = false
-				}
+				dirValid[prefix] = false
+				dirValid[parent] = false
 				return nil, nil
 			}
 			if err != nil {
 				return nil, err
 			}
 			if !info.IsDir() {
-				if dirValid != nil {
-					dirValid[prefix] = false
-					dirValid[parent] = false
-				}
+				dirValid[prefix] = false
+				dirValid[parent] = false
 				return nil, nil
 			}
-			if dirValid != nil {
-				dirValid[prefix] = true
-			}
+			dirValid[prefix] = true
 			if idx < 0 {
 				break
 			}

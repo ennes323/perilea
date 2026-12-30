@@ -85,7 +85,7 @@ func (c *TreeCache) EnsureTree(ctx context.Context, treeHash string, tarReader i
 		return "", err
 	}
 	defer lock.Close()
-	if err := lockExclusive(lock); err != nil {
+	if err := lockExclusiveContext(ctx, lock); err != nil {
 		return "", err
 	}
 	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
@@ -117,8 +117,20 @@ func (c *TreeCache) EnsureTree(ctx context.Context, treeHash string, tarReader i
 	return tree, marker.Close()
 }
 
+// archive/tar accepts a physical EOF between entries. Only its own EOF,
+// after two zero blocks, proves the upload included the end marker.
+type tarTrailerReader struct{ io.Reader }
+
+func (r tarTrailerReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if err == io.EOF {
+		err = io.ErrUnexpectedEOF
+	}
+	return n, err
+}
+
 func unpackTree(ctx context.Context, root *os.Root, input io.Reader) error {
-	archive := tar.NewReader(bufio.NewReaderSize(contextReader{ctx, input}, 256<<10))
+	archive := tar.NewReader(tarTrailerReader{bufio.NewReaderSize(contextReader{ctx, input}, 256<<10)})
 	entries := make(map[string]struct{})
 	tree := domain.NewLinkTree()
 	dirModes := map[string]os.FileMode{".": 0o755}

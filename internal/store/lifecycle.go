@@ -20,6 +20,17 @@ func writableName(kind, requested, current string, archivedAt *time.Time) error 
 	if archivedAt != nil {
 		return fmt.Errorf("%w: %s %q is archived", domain.ErrPrecondition, kind, current)
 	}
+	return validateLedgerPath(kind, requested)
+}
+
+// Artifact names may be relative paths. Keep ordinary dots in names, but
+// never accept segments that path cleaning would discard or resolve.
+func validateLedgerPath(kind, name string) error {
+	for part := range strings.SplitSeq(name, "/") {
+		if part == "." || part == ".." || part == "" || strings.ContainsRune(part, 0) {
+			return fmt.Errorf("%w: unsafe %s name %q", domain.ErrInvalidArgument, kind, name)
+		}
+	}
 	return nil
 }
 
@@ -29,7 +40,7 @@ func validateNewName(kind, name string) error {
 		return fmt.Errorf("%w: new %s name %q must be non-empty without surrounding spaces, '/', '@', or control characters",
 			domain.ErrInvalidArgument, kind, name)
 	}
-	return nil
+	return validateLedgerPath(kind, name)
 }
 
 // RenameExperiment makes newName the current name. The earlier names stay reserved for the
@@ -53,12 +64,7 @@ func (s *Store) RenameExperiment(ctx context.Context, id, newName string) (domai
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		// Workspace requests accept an experiment ID in place of its name.
-		err = tx.QueryRowContext(ctx, "SELECT id FROM experiments WHERE id = ?", newName).Scan(&owner)
-		if err == nil && owner != id {
-			return fmt.Errorf("%w: experiment name %q is the ID of another experiment", domain.ErrConflict, newName)
-		}
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		if err := checkExperimentIDName(ctx, tx, id, newName); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx,
@@ -180,7 +186,8 @@ var (
 		{"plan", `SELECT id FROM plans WHERE experiment_id = ?2 AND EXISTS (SELECT 1 FROM json_each(plans.spec_json, '$.hub_variants')
 			WHERE json_extract(value, '$.ParentVariantID') = ?1)`},
 		{"child variant", "SELECT id FROM variants WHERE experiment_id = ?2 AND parent_variant_id = ?1"},
-		// Frozen evidence names variants by ID and by initial name at any depth.
+		// json_tree covers the primary evidence and each more_evidence snapshot,
+		// including nested cohort references by ID or initial name.
 		{"conclusion", `SELECT COALESCE(json_extract(payload_json, '$.id'), seq) FROM events
 			WHERE experiment_id = ?2 AND type = 'conclusion_recorded' AND EXISTS (SELECT 1 FROM json_tree(events.payload_json)
 				WHERE (key = 'variant_id' AND atom = ?1) OR (key IN ('variant_name', 'baseline_variant') AND atom IN ` + variantNames + `))`},

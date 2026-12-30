@@ -181,6 +181,7 @@ type FingerprintInput struct {
 	DeclaredEnvHash   string            `json:"declared_env_hash"`
 	DatasetManifests  map[string]string `json:"dataset_manifests"`
 	BaseWeightsSHA256 map[string]string `json:"base_weights_sha256"`
+	UpstreamSHA256    map[string]string `json:"upstream_sha256,omitempty"`
 	IgnoreArgs        []string          `json:"-"`
 }
 
@@ -197,26 +198,13 @@ func ComputeFingerprint(in FingerprintInput) (string, error) {
 	if len(in.MatrixVars) == 0 {
 		in.MatrixVars = nil
 	}
-	if len(in.Command) > 1 && len(in.IgnoreArgs) > 0 {
-		command := make([]string, 1, len(in.Command))
-		command[0] = in.Command[0]
-		for i := 1; i < len(in.Command); i++ {
-			arg := in.Command[i]
-			if arg == "--" {
-				command = append(command, in.Command[i:]...)
-				break
-			}
-			name, _, inlineValue := strings.Cut(arg, "=")
-			if !strings.HasPrefix(name, "-") || name == "-" || !slices.Contains(in.IgnoreArgs, name) {
-				command = append(command, arg)
-				continue
-			}
-			if !inlineValue && i+1 < len(in.Command) && isArgumentValue(in.Command[i+1]) {
-				i++
-			}
+	upstream := make(map[string]string, len(in.UpstreamSHA256))
+	for alias, sha := range in.UpstreamSHA256 {
+		if sha != "" {
+			upstream[alias] = sha
 		}
-		in.Command = command
 	}
+	in.Command = FingerprintCommand(in.Command, in.IgnoreArgs)
 	payload := struct {
 		BaseWeightsSHA256 map[string]string `json:"base_weights_sha256"`
 		CodeTreeHash      string            `json:"code_tree_hash"`
@@ -225,8 +213,35 @@ func ComputeFingerprint(in FingerprintInput) (string, error) {
 		DeclaredEnvHash   string            `json:"declared_env_hash"`
 		MatrixVars        map[string]any    `json:"matrix_vars,omitempty"`
 		StepName          string            `json:"step_name,omitempty"`
-	}{in.BaseWeightsSHA256, in.CodeTreeHash, in.Command, in.DatasetManifests, in.DeclaredEnvHash, in.MatrixVars, in.StepName}
+		UpstreamSHA256    map[string]string `json:"upstream_sha256,omitempty"`
+	}{in.BaseWeightsSHA256, in.CodeTreeHash, in.Command, in.DatasetManifests, in.DeclaredEnvHash, in.MatrixVars, in.StepName, upstream}
 	return orderedSHA256(payload, in.MatrixVars)
+}
+
+// FingerprintCommand returns the command template after applying ignore_args.
+// With no filtering the returned slice aliases argv.
+func FingerprintCommand(argv, ignoreArgs []string) []string {
+	if len(argv) > 1 && len(ignoreArgs) > 0 {
+		command := make([]string, 1, len(argv))
+		command[0] = argv[0]
+		for i := 1; i < len(argv); i++ {
+			arg := argv[i]
+			if arg == "--" {
+				command = append(command, argv[i:]...)
+				break
+			}
+			name, _, inlineValue := strings.Cut(arg, "=")
+			if !strings.HasPrefix(name, "-") || name == "-" || !slices.Contains(ignoreArgs, name) {
+				command = append(command, arg)
+				continue
+			}
+			if !inlineValue && i+1 < len(argv) && isArgumentValue(argv[i+1]) {
+				i++
+			}
+		}
+		return command
+	}
+	return argv
 }
 
 func isArgumentValue(arg string) bool {

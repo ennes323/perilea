@@ -62,7 +62,7 @@ func writeCompare(out io.Writer, report domain.CompareReport) error {
 	if report.DesignVerification != nil {
 		writeDesignVerification(&text, report.DesignVerification, names, comparesArms(report.Cohorts))
 	}
-	writeCompareWarnings(&text, "", report.Warnings)
+	writeCompareWarnings(&text, "", report.Warnings, names)
 	_, err := io.WriteString(out, text.String())
 	return err
 }
@@ -213,9 +213,13 @@ func formatStat(stat domain.CompareMetricStat) string {
 	return text
 }
 
-func writeCompareWarnings(out io.Writer, indent string, warnings []domain.CompareDriftWarning) {
+func writeCompareWarnings(out io.Writer, indent string, warnings []domain.CompareDriftWarning, names *domain.CurrentNames) {
 	for _, warning := range warnings {
-		fmt.Fprintf(out, "%sWarning (%s): %s", indent, warning.Kind, warning.Message)
+		fmt.Fprintf(out, "%sWarning (%s): ", indent, warning.Kind)
+		if warning.VariantName != "" {
+			fmt.Fprintf(out, "%s: ", names.VariantName(warning.VariantName))
+		}
+		fmt.Fprint(out, warning.Message)
 		if len(warning.RunIDs) > 0 {
 			fmt.Fprintf(out, " [%s]", strings.Join(warning.RunIDs, ", "))
 		}

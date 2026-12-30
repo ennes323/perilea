@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"slices"
@@ -64,11 +65,23 @@ func OpenHashCache(path string, mode HashCacheKeyMode) (*HashCache, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := json.Unmarshal(data, &cache.entries); err != nil {
-		return nil, fmt.Errorf("read hash cache %q: %w", path, err)
+	err = json.Unmarshal(data, &cache.entries)
+	if err == nil {
+		if cache.entries == nil {
+			err = errors.New("expected a hash map")
+		}
+		for key, entry := range cache.entries {
+			if key == "" || entry.Size < 0 || !lowercaseHex(entry.SHA256, sha256HexLength) {
+				err = errors.New("invalid file hash entry")
+				break
+			}
+		}
 	}
-	if cache.entries == nil {
+	if err != nil {
+		// A type error can leave a partially populated map. Trust none of it.
+		log.Printf("warning: rebuilding corrupt hash cache %q: %v", path, err)
 		cache.entries = make(map[string]cachedFileHash)
+		cache.dirty = true
 	}
 	return cache, nil
 }
@@ -116,7 +129,7 @@ func (c *HashCache) hashFile(ctx context.Context, name, relative string, info fs
 	if cached.Size == size && cached.MtimeNS == mtime && lowercaseHex(cached.SHA256, 64) {
 		return cached.SHA256, size, nil
 	}
-	digest, actualSize, err := hashFile(ctx, name)
+	digest, actualSize, err := HashFileContext(ctx, name)
 	if err == nil && size == actualSize {
 		c.mu.Lock()
 		value := cachedFileHash{Size: size, MtimeNS: mtime, SHA256: digest}
@@ -243,7 +256,7 @@ func walkDataset(ctx context.Context, root string, excludes []string, cache *Has
 		job := &jobs[i]
 		item := &manifest.Entries[job.index]
 		if cache == nil {
-			item.SHA256, item.Size, job.err = hashFile(ctx, job.name)
+			item.SHA256, item.Size, job.err = HashFileContext(ctx, job.name)
 			return
 		}
 		info, err := job.entry.Info()

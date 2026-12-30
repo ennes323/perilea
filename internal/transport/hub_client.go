@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash"
@@ -47,10 +48,62 @@ func (c *HubClient) RequireCapability(ctx context.Context, cap string) error {
 	switch cap {
 	case CapabilityLedgerLifecycle:
 		need = "rename, archive, unarchive, delete, and --include-archived"
+	case CapabilityMetricDirections:
+		need = "research.metric_directions"
+	case CapabilityLostForceRelease:
+		need = "mark-lost --force-release"
 	case CapabilityArtifactProtection:
 		need = "--pin-artifact and artifact pull"
 	}
 	return RequireCapability(ctx, c, cap, need)
+}
+
+// RequirePlanCapabilities checks only fields that would change plan semantics
+// if an older Hub silently discarded them. Inspect the serialized research
+// object so a similarly named matrix axis or nested metric cannot trigger it.
+func RequirePlanCapabilities(ctx context.Context, client HealthReader, spec domain.PlanSpec) error {
+	for _, step := range spec.Steps {
+		if step.Priority != nil {
+			if err := RequireCapability(ctx, client, CapabilityPlanPriority, "steps[].priority"); err != nil {
+				return err
+			}
+			break
+		}
+	}
+	if slices.ContainsFunc(spec.Steps, func(step domain.PlanStepSpec) bool {
+		for _, v := range step.Uses {
+			if strings.HasPrefix(strings.TrimSpace(v), "run:") {
+				return true
+			}
+		}
+		return step.AllowUnsuccessfulInputs
+	}) {
+		if err := RequireCapability(ctx, client, CapabilityExternalInputs, "uses: run: or allow_unsuccessful_inputs"); err != nil {
+			return err
+		}
+	}
+	if spec.HasArmResources() {
+		if err := RequireCapability(ctx, client, CapabilityArmStepResources, "arms[].steps"); err != nil {
+			return err
+		}
+	}
+	if spec.Research == nil {
+		return nil
+	}
+	data, err := json.Marshal(spec.Research)
+	if err != nil {
+		return err
+	}
+	var fields struct {
+		Directions map[string]json.RawMessage `json:"metric_directions"`
+	}
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	if len(fields.Directions) != 0 {
+		return RequireCapability(ctx, client, CapabilityMetricDirections, "research.metric_directions")
+	}
+	return nil
 }
 
 type HealthReader interface {
@@ -63,6 +116,10 @@ func RequireCapability(ctx context.Context, client HealthReader, cap, need strin
 	if err != nil {
 		return err
 	}
+	return checkCapability(health, cap, need)
+}
+
+func checkCapability(health HubHealthResponse, cap, need string) error {
 	if !health.HasCapability(cap) {
 		return fmt.Errorf("%w: Hub (version %s) does not support %q (required for %s); upgrade the Hub", domain.ErrPrecondition, health.Version, cap, need)
 	}
@@ -106,11 +163,34 @@ func (c *HubClient) CancelRun(ctx context.Context, runID string, req CancelReque
 	return callJSON[domain.Run](ctx, c.rpc, http.MethodPost, "/v1/runs/"+url.PathEscape(runID)+"/cancel", req)
 }
 
+func (c *HubClient) ListRunOutputs(ctx context.Context, runID string) (RunOutputsListResponse, error) {
+	resp, err := callJSON[RunOutputsListResponse](ctx, c.rpc, http.MethodGet, "/v1/runs/"+url.PathEscape(runID)+"/outputs", nil)
+	return resp, hubOutputError(err)
+}
+
+func (c *HubClient) TailRunOutput(ctx context.Context, runID string, req RunOutputTailRequest) (RunOutputTailResponse, error) {
+	resp, err := callJSON[RunOutputTailResponse](ctx, c.rpc, http.MethodGet, runOutputTailURL(runID, req), nil)
+	return resp, hubOutputError(err)
+}
+
+func hubOutputError(err error) error {
+	var rpcErr *responseError
+	if errors.As(err, &rpcErr) && rpcErr.status == http.StatusNotFound && rpcErr.cause == nil {
+		return fmt.Errorf("%w: the running Hub does not support output inspection; upgrade and restart the Hub", domain.ErrPrecondition)
+	}
+	return err
+}
+
 func (c *HubClient) GetRunLogs(ctx context.Context, runID string, req LogsTailRequest) (LogsTailResponse, error) {
 	return callJSON[LogsTailResponse](ctx, c.rpc, http.MethodGet, logsURL(runID, req), nil)
 }
 
 func (c *HubClient) SubmitPlan(ctx context.Context, req SubmitPlanRequest) (SubmitPlanResponse, error) {
+	if req.Scratch {
+		if err := RequireCapability(ctx, c, CapabilityScratchDAGPlans, "plan submit --scratch"); err != nil {
+			return SubmitPlanResponse{}, err
+		}
+	}
 	return callJSON[SubmitPlanResponse](ctx, c.rpc, http.MethodPost, "/v1/plans", req)
 }
 
@@ -139,6 +219,12 @@ func (c *HubClient) WaitEvent(ctx context.Context, req WaitEventRequest) (WaitEv
 	if req.TimeoutSeconds != 0 {
 		query.Set("timeout", strconv.Itoa(req.TimeoutSeconds))
 	}
+	if req.Payload != "" {
+		query.Set("payload", req.Payload)
+	}
+	if req.Limit != 0 {
+		query.Set("limit", strconv.Itoa(req.Limit))
+	}
 	path := "/v1/events/wait"
 	if len(query) != 0 {
 		path += "?" + query.Encode()
@@ -146,7 +232,46 @@ func (c *HubClient) WaitEvent(ctx context.Context, req WaitEventRequest) (WaitEv
 	return callJSON[WaitEventResponse](ctx, c.rpc, http.MethodGet, path, nil)
 }
 
+// RequireConcludeCapabilities checks all evidence and pins against one Hub health response.
+func RequireConcludeCapabilities(ctx context.Context, client HealthReader, req ConcludeRequest) error {
+	archived := req.CompareQuery != nil && req.CompareQuery.IncludeArchived
+	// ResolveQuery rewrites the alias fields, so operate on each value copy.
+	for _, ref := range req.MoreEvidence {
+		q, err := ref.ResolveQuery()
+		if err != nil {
+			return err
+		}
+		if q != nil && q.IncludeArchived {
+			archived = true
+		}
+	}
+	if len(req.MoreEvidence) == 0 && !archived && len(req.PinArtifacts) == 0 {
+		return nil
+	}
+	health, err := client.Health(ctx)
+	if err != nil {
+		return err
+	}
+	if len(req.MoreEvidence) > 0 {
+		if err := checkCapability(health, CapabilityMultiEvidenceConclude, "more_evidence"); err != nil {
+			return err
+		}
+	}
+	if archived {
+		if err := checkCapability(health, CapabilityLedgerLifecycle, "include_archived or --include-archived"); err != nil {
+			return err
+		}
+	}
+	if len(req.PinArtifacts) > 0 {
+		return checkCapability(health, CapabilityArtifactProtection, "pin_artifacts or --pin-artifact")
+	}
+	return nil
+}
+
 func (c *HubClient) Conclude(ctx context.Context, req ConcludeRequest) (ConcludeResponse, error) {
+	if err := RequireConcludeCapabilities(ctx, c, req); err != nil {
+		return ConcludeResponse{}, err
+	}
 	return callJSON[ConcludeResponse](ctx, c.rpc, http.MethodPost, "/v1/conclude", req)
 }
 
@@ -158,7 +283,26 @@ type ConclusionWriter interface {
 // The CLI compares sets of axes while MCP requires the normalized order.
 func ConcludeWithEvidenceCheck(ctx context.Context, client ConclusionWriter, req ConcludeRequest, check func(requested, echoed []string) error) (ConcludeResponse, error) {
 	resp, err := client.Conclude(ctx, req)
-	if err != nil || req.CompareQuery == nil || len(req.CompareQuery.GroupBy) == 0 {
+	if err != nil {
+		return resp, err
+	}
+	for i, ref := range req.MoreEvidence {
+		q := ref.CompareQuery
+		if q == nil {
+			q = ref.Query
+		}
+		if q == nil || len(q.GroupBy) == 0 {
+			continue
+		}
+		var axes []string
+		if resp.Record != nil && i < len(resp.Record.MoreEvidence) {
+			axes = resp.Record.MoreEvidence[i].Query.GroupBy
+		}
+		if err := check(q.GroupBy, axes); err != nil {
+			return ConcludeResponse{}, err
+		}
+	}
+	if req.CompareQuery == nil || len(req.CompareQuery.GroupBy) == 0 {
 		return resp, err
 	}
 	var echoed []string
@@ -175,6 +319,12 @@ func (c *HubClient) Brief(ctx context.Context, req BriefRequest) (domain.BriefRe
 	query := url.Values{"experiment": {req.ExperimentName}}
 	if req.VariantName != "" {
 		query.Set("variant", req.VariantName)
+	}
+	if req.Detail != "" {
+		query.Set("detail", req.Detail)
+	}
+	if req.JudgmentID != "" {
+		query.Set("judgment_id", req.JudgmentID)
 	}
 	return callJSON[domain.BriefReport](ctx, c.rpc, http.MethodGet, "/v1/brief?"+query.Encode(), nil)
 }
@@ -203,13 +353,40 @@ func (c *HubClient) GetStatus(ctx context.Context, req StatusRequest) (domain.St
 	return callJSON[domain.StatusSummary](ctx, c.rpc, http.MethodGet, "/v1/status?"+query.Encode(), nil)
 }
 
+func (c *HubClient) CompareBatch(ctx context.Context, req CompareBatchRequest) ([]CompareBatchItem, error) {
+	if err := req.Validate(); err != nil {
+		return nil, err
+	}
+	axes, err := domain.NormalizeGroupBy(req.GroupBy)
+	if err != nil {
+		return nil, err
+	}
+	batch, err := callJSON[[]CompareBatchItem](ctx, c.rpc, http.MethodPost, "/v1/compare/batch", req)
+	if err != nil {
+		var respErr *responseError
+		if errors.As(err, &respErr) && respErr.cause == nil && respErr.status == http.StatusNotFound {
+			return nil, fmt.Errorf("%w: the running Hub does not support multi-plan batch compare; upgrade and restart the Hub", domain.ErrPrecondition)
+		}
+		return nil, err
+	}
+	if len(batch) != len(req.PlanIDs) {
+		return nil, fmt.Errorf("incomplete Hub comparison batch")
+	}
+	for i, item := range batch {
+		if item.Query.PlanID != req.PlanIDs[i] || item.Report.PlanID != req.PlanIDs[i] || item.Query.IncludeArchived != req.IncludeArchived || item.EvidenceID != item.Report.EvidenceID || !slices.Equal(item.Query.GroupBy, axes) || !slices.Equal(item.Report.GroupBy, axes) {
+			return nil, fmt.Errorf("Hub returned a mismatched comparison for plan %q", req.PlanIDs[i])
+		}
+	}
+	return batch, nil
+}
+
 func (c *HubClient) Compare(ctx context.Context, req CompareRequest) (domain.CompareReport, error) {
 	report, err := callJSON[domain.CompareReport](ctx, c.rpc, http.MethodPost, "/v1/compare", req)
 	if err != nil {
 		return report, err
 	}
 	if req.PlanID != "" && report.PlanID != req.PlanID {
-		return domain.CompareReport{}, fmt.Errorf("Hub did not apply requested plan_id %q (possible Hub/CLI version skew)", req.PlanID)
+		return domain.CompareReport{}, fmt.Errorf("%w: Hub did not apply requested plan_id %q (possible Hub/CLI version skew)", domain.ErrPrecondition, req.PlanID)
 	}
 	return report, nil
 }
@@ -444,7 +621,53 @@ func (r checkoutTarStream) Read(p []byte) (int, error) {
 }
 
 func (c *HubClient) RunGC(ctx context.Context, req GCRequest) (domain.GCReport, error) {
+	// An older Hub could ignore run_outputs and delete registered artifacts
+	// matching the other selectors.
+	if req.RunOutputs {
+		if err := RequireCapability(ctx, c, CapabilityRunOutputsGC, "gc --run-outputs"); err != nil {
+			return domain.GCReport{}, err
+		}
+	}
 	return callJSON[domain.GCReport](ctx, c.rpc, http.MethodPost, "/v1/gc", req)
+}
+
+func (c *HubClient) ledgerList(ctx context.Context, path string, req LedgerListRequest) (LedgerListResponse, error) {
+	query := url.Values{"include_archived": {strconv.FormatBool(req.IncludeArchived)}, "limit": {strconv.Itoa(req.Limit)}}
+	if req.ExperimentName != "" {
+		query.Set("exp", req.ExperimentName)
+	}
+	res, err := callJSON[LedgerListResponse](ctx, c.rpc, http.MethodGet, path+"?"+query.Encode(), nil)
+	if err != nil {
+		var respErr *responseError
+		var typeErr *json.UnmarshalTypeError
+		if (errors.As(err, &respErr) && respErr.cause == nil && (respErr.status == http.StatusNotFound || respErr.status == http.StatusMethodNotAllowed)) ||
+			(errors.As(err, &typeErr) && typeErr.Value == "array") {
+			return LedgerListResponse{}, fmt.Errorf("%w: the running Hub does not support ledger listing; upgrade and restart the Hub", domain.ErrPrecondition)
+		}
+		return LedgerListResponse{}, err
+	}
+	return res, nil
+}
+
+func (c *HubClient) ListExperiments(ctx context.Context, req LedgerListRequest) (LedgerListResponse, error) {
+	return c.ledgerList(ctx, "/v1/experiments", req)
+}
+
+func (c *HubClient) ListVariants(ctx context.Context, req LedgerListRequest) (LedgerListResponse, error) {
+	if req.ExperimentName == "" {
+		return LedgerListResponse{}, fmt.Errorf("%w: experiment name is required", domain.ErrInvalidArgument)
+	}
+	path := "/v1/experiments/" + url.PathEscape(req.ExperimentName) + "/variants"
+	req.ExperimentName = ""
+	return c.ledgerList(ctx, path, req)
+}
+
+func (c *HubClient) ListPlans(ctx context.Context, req LedgerListRequest) (LedgerListResponse, error) {
+	return c.ledgerList(ctx, "/v1/plans", req)
+}
+
+func (c *HubClient) ListRunsPage(ctx context.Context, req LedgerListRequest) (LedgerListResponse, error) {
+	return c.ledgerList(ctx, "/v1/runs", req)
 }
 
 func (c *HubClient) ListRuns(ctx context.Context, req ListRunsRequest) ([]domain.Run, error) {

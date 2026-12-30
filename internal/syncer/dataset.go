@@ -24,6 +24,23 @@ func BindLocalDataset(ctx context.Context, spec domain.DatasetSpec) (BindResult,
 	return result, err
 }
 
+// BindDatasetWithCache opens and saves the Hub path cache only for computed
+// manifests. A supplied manifest needs only its digest and the transfer list.
+func BindDatasetWithCache(ctx context.Context, spec domain.DatasetSpec, cachePath string) (BindResult, Manifest, error) {
+	if spec.ManifestPath != "" {
+		return BindDataset(ctx, spec, nil)
+	}
+	cache, err := OpenHashCache(cachePath, HashCacheKeyPath)
+	if err != nil {
+		return BindResult{}, Manifest{}, err
+	}
+	result, manifest, err := BindDataset(ctx, spec, cache)
+	if err == nil {
+		err = cache.Save()
+	}
+	return result, manifest, err
+}
+
 func BindDataset(ctx context.Context, spec domain.DatasetSpec, cache *HashCache) (BindResult, Manifest, error) {
 	return bindDataset(ctx, spec, cache, true)
 }
@@ -53,7 +70,7 @@ func bindDataset(ctx context.Context, spec domain.DatasetSpec, cache *HashCache,
 		if !filepath.IsAbs(path) {
 			path = filepath.Join(spec.Path, path)
 		}
-		digest, _, err = hashFile(ctx, path)
+		digest, _, err = HashFileContext(ctx, path)
 		if errors.Is(err, fs.ErrNotExist) {
 			return BindResult{}, Manifest{}, fmt.Errorf("%w: dataset manifest %q", domain.ErrNotFound, path)
 		}

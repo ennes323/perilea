@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/ennes323/perilea/internal/compare"
 	"github.com/ennes323/perilea/internal/domain"
@@ -25,6 +26,7 @@ type comparisonReader interface {
 	ListExperimentMatrixSlots(ctx context.Context, experimentID, stepName string) ([]domain.PlanSlot, error)
 	ListRunsFiltered(ctx context.Context, filter store.RunFilter) ([]domain.Run, error)
 	GetRunsByIDs(ctx context.Context, ids []string) (map[string]domain.Run, error)
+	ListRunDepsByRunIDs(ctx context.Context, ids []string) (map[string][]domain.RunDep, error)
 	ListVariants(ctx context.Context, experimentID string, includeArchived bool) ([]domain.Variant, error)
 	GetVariantByName(ctx context.Context, experimentID, name string) (domain.Variant, error)
 }
@@ -39,19 +41,104 @@ func (s *researchService) Compare(ctx context.Context, req transport.CompareRequ
 	if err != nil {
 		return domain.CompareReport{}, err
 	}
-	out, err := s.buildComparison(ctx, s.store, exp, req, false)
+	out, err := s.buildComparison(ctx, s.store, exp, req, false, nil)
 	if err != nil {
 		return domain.CompareReport{}, err
 	}
-	s.evidence.put(*out.Evidence)
+	if out.Evidence != nil {
+		s.evidence.put(*out.Evidence)
+	}
 	report := *out.Report
-	report.CurrentNames, err = reportCurrentNames(ctx, s.store, exp, report)
+	report.CurrentNames, err = reportCurrentNames(ctx, s.store, exp, compareTargets(report))
 	return report, err
+}
+
+// CompareBatch evaluates each plan independently. Capture the query before
+// Build even for empty reports, which have no frozen evidence.
+func (h *Hub) CompareBatch(ctx context.Context, req transport.CompareBatchRequest) ([]transport.CompareBatchItem, error) {
+	if err := req.Validate(); err != nil {
+		return nil, err
+	}
+	exp, err := h.store.GetExperimentByName(ctx, req.ExperimentName)
+	if err != nil {
+		return nil, err
+	}
+	s := h.research()
+	batch := make([]transport.CompareBatchItem, 0, len(req.PlanIDs))
+	for _, id := range req.PlanIDs {
+		one := req.CompareRequest
+		one.PlanID = id
+		var item transport.CompareBatchItem
+		out, err := s.buildComparison(ctx, s.store, exp, one, true, &item.Query)
+		if err != nil {
+			return nil, fmt.Errorf("plan %s: %w", id, err)
+		}
+		if out.Evidence != nil {
+			s.evidence.put(*out.Evidence)
+			item.Query, item.EvidenceID = out.Evidence.Query, out.Evidence.EvidenceID
+		}
+		// The flag is part of the caller's selection, but plan hashes deliberately
+		// ignore it because a fixed plan always includes its archived variants.
+		item.Query.IncludeArchived = req.IncludeArchived
+		item.Report = *out.Report
+		item.Report.DesignVerification = out.DesignVerification
+		item.Report.CurrentNames, err = reportCurrentNames(ctx, s.store, exp, compareTargets(item.Report))
+		if err != nil {
+			return nil, err
+		}
+		batch = append(batch, item)
+	}
+	return batch, nil
+}
+
+func compareTargets(report domain.CompareReport) displayedTargets {
+	t := newTargets(report.Experiment)
+	t.variants[report.BaselineVariant] = true
+	for _, row := range report.Rows {
+		t.variants[row.VariantName] = true
+	}
+	t.comparison(report.Cohorts, report.Warnings, report.Interpretation)
+	t.design(report.DesignVerification, report.Mode == "arms")
+	return t
+}
+
+func (t displayedTargets) comparison(cohorts []domain.CompareCohort, warnings []domain.CompareDriftWarning, interp *domain.CompareInterpretation) {
+	for _, c := range cohorts {
+		if c.EffectiveBaseline != nil {
+			t.variants[c.EffectiveBaseline.VariantName] = true
+		}
+		for _, a := range c.Arms {
+			t.variants[a.VariantName] = true
+		}
+	}
+	for _, w := range warnings {
+		t.variants[w.VariantName] = true
+	}
+	if interp == nil {
+		return
+	}
+	t.variants[interp.BaselineVariant] = true
+	for _, c := range interp.CellBreakdowns {
+		t.variants[c.VariantName] = true
+	}
+	for _, m := range interp.MissingMetrics {
+		t.variants[m.VariantName] = true
+	}
+	for _, p := range interp.Paired {
+		t.variants[p.VariantName] = true
+		t.variants[p.BaselineVariant] = true
+	}
+	for _, s := range interp.SideEffects {
+		t.variants[s.VariantName] = true
+	}
+	for _, l := range interp.Limitations {
+		t.variants[l.VariantName] = true
+	}
 }
 
 // buildComparison is the one comparison pipeline of compare and conclude. With verify, a
 // cmp:v1 plan comparison also verifies the plan design over all of its slots.
-func (s *researchService) buildComparison(ctx context.Context, r comparisonReader, exp domain.Experiment, req transport.CompareRequest, verify bool) (compare.BuildOutput, error) {
+func (s *researchService) buildComparison(ctx context.Context, r comparisonReader, exp domain.Experiment, req transport.CompareRequest, verify bool, selected *domain.CompareQuery) (compare.BuildOutput, error) {
 	if len(req.BaselineValue) > 0 && len(req.GroupBy) == 0 {
 		return compare.BuildOutput{}, fmt.Errorf("%w: baseline_value requires group_by", domain.ErrInvalidArgument)
 	}
@@ -72,6 +159,9 @@ func (s *researchService) buildComparison(ctx context.Context, r comparisonReade
 	if err != nil {
 		return compare.BuildOutput{}, err
 	}
+	if saved.Scratch {
+		return compare.BuildOutput{}, fmt.Errorf("%w: scratch plan %s cannot supply comparison evidence", domain.ErrPrecondition, plan.ID)
+	}
 	// A Named Arm baseline names an arm, which a rename does not change.
 	if !saved.HasArms() {
 		baseline, err := baselineVariant(ctx, r, exp.ID, req.BaselineVariant)
@@ -89,15 +179,15 @@ func (s *researchService) buildComparison(ctx context.Context, r comparisonReade
 		return compare.BuildOutput{}, err
 	}
 	if !saved.HasArms() && len(groupBy) == 0 {
-		return s.buildLegacyPlanComparison(ctx, r, exp, plan, saved, variants, req, verify)
+		return s.buildLegacyPlanComparison(ctx, r, exp, plan, saved, variants, req, verify, selected)
 	}
-	return s.buildPlanComparison(ctx, r, exp, plan, saved, variants, req, groupBy)
+	return s.buildPlanComparison(ctx, r, exp, plan, saved, variants, req, groupBy, nil, selected)
 }
 
-// buildLegacyPlanComparison keeps the cmp:v1 comparison of a plan with variants and no group axes.
+// buildLegacyPlanComparison keeps cmp:v1 for unaffected, ungrouped variant plans.
 // Archived variants stay, because the plan names them.
 func (s *researchService) buildLegacyPlanComparison(ctx context.Context, r comparisonReader, exp domain.Experiment, plan domain.Plan, saved domain.SavedPlanSpec,
-	variants []domain.Variant, req transport.CompareRequest, verify bool) (compare.BuildOutput, error) {
+	variants []domain.Variant, req transport.CompareRequest, verify bool, selected *domain.CompareQuery) (compare.BuildOutput, error) {
 	runs, err := r.ListRunsFiltered(ctx, store.RunFilter{
 		ExperimentID: exp.ID, PlanID: plan.ID, Scope: domain.RunScopeMatrix, StepName: req.StepName,
 	})
@@ -106,6 +196,11 @@ func (s *researchService) buildLegacyPlanComparison(ctx context.Context, r compa
 	}
 	spec := saved.PlanSpec
 	observations := legacyObservations(variants, runs, "", true, req.AllRevisions)
+	// Only changed semantics cross the version boundary. Use the same all-slot
+	// verification path as grouped comparisons on both reads and writes.
+	if (spec.Research != nil && len(spec.Research.MetricDirections) > 0) || needsStatusV2(observations) {
+		return s.buildPlanComparison(ctx, r, exp, plan, saved, variants, req, nil, observations, selected)
+	}
 	configs := newRunConfigs(s)
 	if researchHasConditionCriteria(spec.Research) {
 		if err := configs.applyAll(observations); err != nil {
@@ -133,12 +228,25 @@ func (s *researchService) buildLegacyPlanComparison(ctx context.Context, r compa
 		}
 		build.VerificationObservations = all
 	}
+	if selected != nil {
+		*selected = build.Query
+	}
 	return compare.Build(build)
 }
 
-// buildPlanComparison builds the cmp:v2 comparison of a Named Arm plan or a grouped sweep plan.
+func needsStatusV2(observations []compare.Observation) bool {
+	for _, o := range observations {
+		if o.Run.Status == domain.RunStatusBlocked || (o.Run.Status == domain.RunStatusCancelled &&
+			slices.ContainsFunc(o.Run.Warnings, func(w string) bool { return strings.HasPrefix(w, "shared_gpu:") })) {
+			return true
+		}
+	}
+	return false
+}
+
+// buildPlanComparison builds the cmp:v2 comparison of one plan.
 func (s *researchService) buildPlanComparison(ctx context.Context, r comparisonReader, exp domain.Experiment, plan domain.Plan, saved domain.SavedPlanSpec,
-	variants []domain.Variant, req transport.CompareRequest, groupBy []string) (compare.BuildOutput, error) {
+	variants []domain.Variant, req transport.CompareRequest, groupBy []string, legacy []compare.Observation, selected *domain.CompareQuery) (compare.BuildOutput, error) {
 	spec := saved.PlanSpec
 	cohort := domain.CompareCohort{CohortID: planCohortID(plan.ID), PlanID: plan.ID, PlanName: plan.Name}
 	query := domain.CompareQuery{Experiment: exp.Name, PlanID: plan.ID, StepName: req.StepName, AllRevisions: req.AllRevisions}
@@ -153,6 +261,10 @@ func (s *researchService) buildPlanComparison(ctx context.Context, r comparisonR
 			}
 			query.BaselineArm, input.BaselineArm, input.BaselineSource = req.BaselineVariant, req.BaselineVariant, "query"
 		}
+	} else if len(groupBy) == 0 {
+		cohort.Kind = domain.CompareCohortPlan
+		query.Mode, query.BaselineVariant = "partitioned", req.BaselineVariant
+		input.BaselineVariant = req.BaselineVariant
 	} else {
 		cohort.Kind, cohort.GroupBy = domain.CompareCohortSweep, groupBy
 		query.Mode, query.GroupBy, query.BaselineVariant, query.BaselineValue = "grouped", groupBy, req.BaselineVariant, req.BaselineValue
@@ -168,6 +280,20 @@ func (s *researchService) buildPlanComparison(ctx context.Context, r comparisonR
 	if err != nil {
 		return compare.BuildOutput{}, err
 	}
+	// Ordinary plans also include current runs created by the plan that
+	// are no longer bound to a slot. Keep the slot projection for reused runs.
+	if len(legacy) > 0 {
+		bound := make(map[string]bool, len(all))
+		for _, o := range all {
+			bound[o.Run.ID] = true
+		}
+		for _, o := range legacy {
+			if !bound[o.Run.ID] {
+				o.PlanID, o.CohortID = plan.ID, cohort.CohortID
+				all = append(all, o)
+			}
+		}
+	}
 	build := compare.BuildRequest{Query: query, Cohorts: []compare.CohortInput{input}, PlanSpec: &spec, EmitV2: true}
 	if spec.Research != nil {
 		if err := newRunConfigs(s).applyAll(all); err != nil {
@@ -179,6 +305,11 @@ func (s *researchService) buildPlanComparison(ctx context.Context, r comparisonR
 		if build.BaselineDriftFindings, err = s.baselineDriftFindings(ctx, exp.ID, plan.ID, saved, nil); err != nil {
 			return compare.BuildOutput{}, err
 		}
+		verification, findings, err := armBudget(spec, build.BaselineDriftFindings)
+		if err != nil {
+			return compare.BuildOutput{}, err
+		}
+		build.PlanSpec, build.BaselineDriftFindings = &verification, findings
 		// Sibling steps of the displayed step verify the same cells.
 		build.VerificationObservations = all
 	}
@@ -187,11 +318,14 @@ func (s *researchService) buildPlanComparison(ctx context.Context, r comparisonR
 			build.Observations = append(build.Observations, o)
 		}
 	}
+	if selected != nil {
+		*selected = build.Query
+	}
 	return compare.Build(build)
 }
 
 // buildExperimentComparison partitions an experiment into a general code cohort, one cohort per
-// Named Arm plan, and one per sweep plan. With only general observations it keeps cmp:v1.
+// Named Arm, sweep or conflicting ordinary plan. Unaffected general reports keep cmp:v1.
 // Unless req.IncludeArchived, every cohort leaves out archived variants and the arms on their code.
 func (s *researchService) buildExperimentComparison(ctx context.Context, r comparisonReader, exp domain.Experiment, req transport.CompareRequest) (compare.BuildOutput, error) {
 	variants, err := r.ListVariants(ctx, exp.ID, true)
@@ -228,6 +362,8 @@ func (s *researchService) buildExperimentComparison(ctx context.Context, r compa
 		return compare.BuildOutput{}, err
 	}
 
+	// A scratch matrix slot only retains its variant key, never a formal variant ID.
+	slots = slices.DeleteFunc(slots, func(slot domain.PlanSlot) bool { return slot.VariantID == "" })
 	type planCohort struct {
 		plan     domain.Plan
 		spec     domain.PlanSpec
@@ -235,13 +371,19 @@ func (s *researchService) buildExperimentComparison(ctx context.Context, r compa
 		observed bool
 	}
 	cohorts := make(map[string]*planCohort)
+	ordinary := make(map[string]*planCohort)
+	ignoreArgs := map[string][]string{"": exp.Config.FingerprintIgnoreArgs}
 	var order []string
 	for _, plan := range plans {
 		saved, err := decodeSavedPlanSpec(plan)
 		if err != nil {
 			return compare.BuildOutput{}, err
 		}
+		if saved.Scratch {
+			continue
+		}
 		spec := saved.PlanSpec
+		ignoreArgs[plan.ID] = saved.Config.FingerprintIgnoreArgs
 		cohort := domain.CompareCohort{CohortID: planCohortID(plan.ID), PlanID: plan.ID, PlanName: plan.Name}
 		if spec.HasArms() {
 			cohort.Kind, cohort.Arms = domain.CompareCohortNamedArm, cohortArms(spec, variants)
@@ -249,14 +391,40 @@ func (s *researchService) buildExperimentComparison(ctx context.Context, r compa
 		} else if axes := sweepAxes(spec.Matrix); len(axes) > 0 {
 			cohort.Kind, cohort.GroupBy = domain.CompareCohortSweep, axes
 		} else {
-			continue
+			cohort.Kind = domain.CompareCohortPlan
 		}
 		pc := &planCohort{plan: plan, spec: spec}
 		pc.input = compare.CohortInput{Cohort: cohort, PlanSpec: &pc.spec}
-		cohorts[plan.ID] = pc
+		if cohort.Kind == domain.CompareCohortPlan {
+			pc.input.BaselineVariant = req.BaselineVariant
+			ordinary[plan.ID] = pc
+		} else {
+			cohorts[plan.ID] = pc
+		}
 		order = append(order, plan.ID)
 	}
 
+	// Classify by current slot ownership, including a run reused from another
+	// plan. A split moves all slots of each participating plan together.
+	owners := map[string][]string{}
+	for _, slot := range slots {
+		if ordinary[slot.PlanID] != nil {
+			owners[slot.CurrentRunID] = append(owners[slot.CurrentRunID], slot.PlanID)
+		}
+	}
+	candidates := legacyObservations(listed, runs, "", false, req.AllRevisions)
+	candidates = slices.DeleteFunc(candidates, func(o compare.Observation) bool {
+		return o.Run.Status != domain.RunStatusSucceeded || (cohorts[o.Run.CreatedByPlanID] != nil && len(owners[o.Run.ID]) == 0)
+	})
+	conflicts, limits, err := generalConflicts(ctx, r, candidates, ignoreArgs, owners)
+	if err != nil {
+		return compare.BuildOutput{}, err
+	}
+	for id := range conflicts {
+		for _, owner := range owners[id] {
+			cohorts[owner] = ordinary[owner]
+		}
+	}
 	runsByID := make(map[string]domain.Run, len(runs))
 	for _, run := range runs {
 		runsByID[run.ID] = run
@@ -293,18 +461,22 @@ func (s *researchService) buildExperimentComparison(ctx context.Context, r compa
 		}
 	}
 
-	// A run enters the general cohort unless only Named Arm or sweep plans own it.
+	// A run enters the general cohort unless only partitioned plans own it.
 	generalRuns := slices.DeleteFunc(slices.Clone(runs), func(run domain.Run) bool {
 		return cohorts[run.CreatedByPlanID] != nil && !adoptedByGeneral[run.ID]
 	})
 	query := domain.CompareQuery{Experiment: exp.Name, BaselineVariant: req.BaselineVariant, StepName: req.StepName,
 		AllRevisions: req.AllRevisions, IncludeArchived: req.IncludeArchived}
-	if len(observations) == 0 {
-		return compare.Build(compare.BuildRequest{Query: query, Observations: legacyObservations(listed, generalRuns, "", false, req.AllRevisions)})
+	general := legacyObservations(listed, generalRuns, "", false, req.AllRevisions)
+	if len(observations) == 0 && !needsStatusV2(general) {
+		return compare.Build(compare.BuildRequest{Query: query, Observations: general, Limitations: limits})
 	}
 	query.Mode = "partitioned"
 	var inputs []compare.CohortInput
-	if general := legacyObservations(listed, generalRuns, compareGeneralCohortID, false, req.AllRevisions); len(general) > 0 {
+	if len(general) > 0 {
+		for i := range general {
+			general[i].CohortID = compareGeneralCohortID
+		}
 		input := compare.CohortInput{Cohort: domain.CompareCohort{CohortID: compareGeneralCohortID, Kind: domain.CompareCohortGeneral}, BaselineVariant: req.BaselineVariant}
 		if req.BaselineVariant != "" {
 			input.BaselineSource = "query"
@@ -313,11 +485,160 @@ func (s *researchService) buildExperimentComparison(ctx context.Context, r compa
 		observations = append(general, observations...)
 	}
 	for _, id := range order {
-		if pc := cohorts[id]; pc.observed {
+		if pc := cohorts[id]; pc != nil && pc.observed {
 			inputs = append(inputs, pc.input)
 		}
 	}
-	return compare.Build(compare.BuildRequest{Query: query, Cohorts: inputs, Observations: observations, EmitV2: true})
+	return compare.Build(compare.BuildRequest{Query: query, Cohorts: inputs, Observations: observations, Limitations: limits, EmitV2: true})
+}
+
+// generalConflicts compares execution conditions within a variant revision
+// and step. Artifact bytes are comparable only inside one matrix cell.
+func generalConflicts(ctx context.Context, r comparisonReader, observations []compare.Observation, ignore, owners map[string][]string) (map[string]bool, []domain.CompareLimitation, error) {
+	type row struct {
+		variant, step string
+		revision      int
+	}
+	rows := map[row][]compare.Observation{}
+	var ids []string
+	for _, o := range observations {
+		key := row{o.VariantID, o.StepName, o.Revision}
+		rows[key] = append(rows[key], o)
+	}
+	for _, group := range rows {
+		if len(group) > 1 {
+			for _, o := range group {
+				ids = append(ids, o.Run.ID)
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return nil, nil, nil
+	}
+	deps, err := r.ListRunDepsByRunIDs(ctx, ids)
+	if err != nil {
+		return nil, nil, err
+	}
+	producers := map[string]bool{}
+	for _, edges := range deps {
+		for _, d := range edges {
+			if d.ArtifactSHA256 != "" {
+				producers[d.DependsOnRunID] = true
+			}
+		}
+	}
+	upstream, err := r.GetRunsByIDs(ctx, slices.Sorted(maps.Keys(producers)))
+	if err != nil {
+		return nil, nil, err
+	}
+	// The ledger stores argv before Worker expansion. Never infer an axis by
+	// replacing literal integers, even when they happen to equal the seed.
+	type condition struct {
+		Command     []string
+		GPUs        int
+		Tree, Alias string
+	}
+	encode := func(v any) string {
+		data, _ := domain.CanonicalJSON(v) // Only strings, counts and slices thereof.
+		return string(data)
+	}
+	keyFor := func(run domain.Run, ignoreArgs []string) (string, error) {
+		command := func(x domain.Run) []string {
+			return domain.FingerprintCommand(x.Command, ignoreArgs)
+		}
+		var inputs []string
+		for _, d := range deps[run.ID] {
+			if d.ArtifactSHA256 == "" {
+				continue
+			}
+			producer, ok := upstream[d.DependsOnRunID]
+			if !ok {
+				return "", fmt.Errorf("%w: upstream run %q", domain.ErrNotFound, d.DependsOnRunID)
+			}
+			if producer.Status == domain.RunStatusSucceeded {
+				inputs = append(inputs, encode(condition{command(producer), len(producer.GPUIDs), producer.CodeTreeHash, d.Alias}))
+			}
+		}
+		slices.Sort(inputs)
+		return encode(struct {
+			Command   []string
+			GPUs      int
+			Producers []string
+		}{command(run), len(run.GPUIDs), inputs}), nil
+	}
+	conflicts := map[string]bool{}
+	var limits []domain.CompareLimitation
+	for _, group := range rows {
+		if len(group) < 2 {
+			continue
+		}
+		// A saved ignore policy can change between submissions. Compare all
+		// consumers and their producers under one policy for this row.
+		names := map[string]bool{}
+		include := func(planID string) {
+			for _, name := range ignore[planID] {
+				names[name] = true
+			}
+		}
+		for _, o := range group {
+			include(o.Run.CreatedByPlanID)
+			for _, planID := range owners[o.Run.ID] {
+				include(planID)
+			}
+			for _, dep := range deps[o.Run.ID] {
+				if producer, ok := upstream[dep.DependsOnRunID]; ok && dep.ArtifactSHA256 != "" && producer.Status == domain.RunStatusSucceeded {
+					include(producer.CreatedByPlanID)
+				}
+			}
+		}
+		ignoreArgs := slices.Sorted(maps.Keys(names))
+		conditions := map[string][]string{}
+		rawByKey := map[string]string{}
+		ignored := map[string]bool{}
+		cells := map[string]map[string][]string{}
+		for _, o := range group {
+			id := o.Run.ID
+			key, err := keyFor(o.Run, ignoreArgs)
+			if err != nil {
+				return nil, nil, err
+			}
+			raw, err := keyFor(o.Run, nil)
+			if err != nil {
+				return nil, nil, err
+			}
+			if prev, ok := rawByKey[key]; ok && prev != raw {
+				ignored[key] = true
+			}
+			rawByKey[key] = raw
+			conditions[key] = append(conditions[key], id)
+			_, cell := domain.ResidualMatrixVars(o.MatrixVars, nil)
+			if cells[cell] == nil {
+				cells[cell] = map[string][]string{}
+			}
+			content := encode(upstreamInputs(deps[id]))
+			cells[cell][content] = append(cells[cell][content], id)
+		}
+		mark := func(buckets map[string][]string) {
+			if len(buckets) > 1 {
+				for _, ids := range buckets {
+					for _, id := range ids {
+						conflicts[id] = true
+					}
+				}
+			}
+		}
+		mark(conditions)
+		for _, bucket := range cells {
+			mark(bucket)
+		}
+		for key := range ignored {
+			ids := conditions[key]
+			slices.Sort(ids)
+			limits = append(limits, domain.CompareLimitation{Kind: domain.LimitationIgnoredArgsDiffer, VariantName: group[0].VariantName, StepName: group[0].StepName, RunIDs: ids, Message: "Commands differ in arguments excluded by ignore_args."})
+		}
+	}
+	slices.SortFunc(limits, func(a, b domain.CompareLimitation) int { return slices.Compare(a.RunIDs, b.RunIDs) })
+	return conflicts, limits, nil
 }
 
 const compareGeneralCohortID = "general"
@@ -552,6 +873,16 @@ func (c *runConfigs) applyAll(observations []compare.Observation) error {
 			continue
 		}
 		rc, ok := c.byRun[run.ID]
+		if inputs := c.service.inputs; inputs != nil {
+			if err := inputs.failures[run.ID]; err != nil {
+				return err
+			}
+			rc, ok = inputs.configs[run.ID]
+			if !ok {
+				inputs.pending = append(inputs.pending, run.ID)
+				continue
+			}
+		}
 		if !ok {
 			var err error
 			if rc, err = c.service.readRunConfig(run.ID); err != nil {
@@ -560,6 +891,9 @@ func (c *runConfigs) applyAll(observations []compare.Observation) error {
 			c.byRun[run.ID] = rc
 		}
 		o.ConfigState, o.ConfigDigest, o.ObservedConfig = rc.state, rc.digest, rc.config
+	}
+	if inputs := c.service.inputs; inputs != nil && len(inputs.pending) > 0 {
+		return errConclusionInputs
 	}
 	return nil
 }
@@ -596,7 +930,20 @@ func (s *researchService) lookupEvidence(ctx context.Context, experimentID, evid
 		return ev, true
 	}
 	if rec, found, err := s.store.FindConclusionByEvidenceID(ctx, experimentID, evidenceID); err == nil && found && rec.Evidence != nil {
-		return *rec.Evidence, true
+		if rec.EvidenceID == evidenceID {
+			return *rec.Evidence, true
+		}
+		for _, ev := range rec.MoreEvidence {
+			if ev.EvidenceID == evidenceID {
+				// Secondary cmp:v1 snapshots store frozen interpretation and verification for
+				// handover display; strip them here so DiffEvidence matches live v1 snapshots.
+				if ev.Version < 2 {
+					ev.Interpretation = nil
+					ev.DesignVerification = nil
+				}
+				return ev, true
+			}
+		}
 	}
 	return domain.CompareEvidence{}, false
 }

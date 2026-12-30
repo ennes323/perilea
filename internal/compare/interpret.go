@@ -11,28 +11,6 @@ import (
 	"github.com/ennes323/perilea/internal/domain"
 )
 
-// EnrichInterpretation adds plan intent and measurement evidence to an Aggregate
-// report. Its rows already identify the selected variants, revisions and runs.
-func EnrichInterpretation(report *domain.CompareReport, variants []domain.Variant, runs []domain.Run, planSpec *domain.PlanSpec, configs map[string]json.RawMessage) {
-	report.Interpretation = buildInterpretation(*report, runs, planSpec, configs)
-}
-
-func buildInterpretation(report domain.CompareReport, runs []domain.Run, spec *domain.PlanSpec, configs map[string]json.RawMessage) *domain.CompareInterpretation {
-	out := &domain.CompareInterpretation{}
-	if report.BaselineVariant != "" {
-		out.BaselineVariant, out.BaselineSource = report.BaselineVariant, "query"
-	}
-	if spec != nil && spec.Research != nil {
-		out.PrimaryMetric = spec.Research.PrimaryMetric
-		if out.BaselineVariant == "" && spec.Research.Baseline != "" {
-			out.BaselineVariant, out.BaselineSource = spec.Research.Baseline, "plan_research"
-		}
-	}
-	base, isBase := baselineSelector{variant: out.BaselineVariant}.resolve(report.Rows)
-	interpretRows(out, report.Rows, cohortInterpretation{base: base, isBase: isBase, spec: spec}, newFlatCache(runs, configs))
-	return out
-}
-
 // cohortInterpretation is how interpretRows reads the rows of one cohort.
 type cohortInterpretation struct {
 	base   []int
@@ -40,8 +18,8 @@ type cohortInterpretation struct {
 	spec   *domain.PlanSpec
 	// identity marks Named Arm and grouped pairs with code and var changes.
 	identity bool
-	// active states that the cohort has a baseline, so a row without one is a limitation.
-	active bool
+	// A selected baseline can be absent from any cmp:v2 cohort.
+	reportMissingBaseline bool
 	// grouped marks a group-by sweep, where against_baseline acceptance never applies.
 	grouped bool
 }
@@ -97,7 +75,8 @@ func interpretRows(out *domain.CompareInterpretation, rows []domain.CompareRow, 
 			baseline = rows[base]
 			for _, name := range slices.Sorted(maps.Keys(byRow[i])) {
 				if b, found := byRow[base][name]; found {
-					p, ok := pairCells(byRow[i][name], b, out)
+					p, limits, ok := pairedMeanDelta(byRow[i][name], b)
+					out.Limitations = append(out.Limitations, limits...)
 					if !ok {
 						continue
 					}
@@ -110,9 +89,9 @@ func interpretRows(out *domain.CompareInterpretation, rows []domain.CompareRow, 
 					paired[name] = p
 				}
 			}
-		} else if c.active && c.identity {
+		} else if c.reportMissingBaseline {
 			out.Limitations = append(out.Limitations, domain.CompareLimitation{
-				Kind: LimitationBaselineUnobserved, VariantName: row.VariantName, CohortID: row.CohortID, ArmName: row.ArmName,
+				Kind: domain.LimitationBaselineUnobserved, VariantName: row.VariantName, CohortID: row.CohortID, ArmName: row.ArmName,
 				GroupValues: row.GroupValues, StepName: row.StepName,
 				Message: fmt.Sprintf("%s step %q has no baseline row with succeeded observations; no delta or paired comparison", rowLabel(row), row.StepName),
 			})
@@ -122,9 +101,6 @@ func interpretRows(out *domain.CompareInterpretation, rows []domain.CompareRow, 
 		}
 	}
 }
-
-// LimitationBaselineUnobserved marks a candidate whose baseline has no succeeded observations.
-const LimitationBaselineUnobserved domain.CompareLimitationKind = "baseline_unobserved"
 
 // changedVars lists the arm vars and group axes whose values differ between two rows.
 func changedVars(candidate, base domain.CompareRow) []string {
@@ -149,6 +125,7 @@ func collapseCells(row domain.CompareRow, stat domain.CompareMetricStat, out *do
 	var repeated, ids []string
 	// Values are sorted by canonical cell key, then by run ID.
 	for values := stat.Values; len(values) > 0; {
+		group := values
 		first := values[0]
 		cell := domain.CompareCellSummary{CellKey: first.CellKey, MatrixVars: first.MatrixVars, Min: first.Value, Max: first.Value}
 		for len(values) > 0 && values[0].CellKey == cell.CellKey {
@@ -160,6 +137,13 @@ func collapseCells(row domain.CompareRow, stat domain.CompareMetricStat, out *do
 		}
 		cell.ObservationCount = len(cell.RunIDs)
 		cell.Mean /= float64(cell.ObservationCount)
+		if !isFiniteFloat(cell.Mean) {
+			numbers := make([]float64, cell.ObservationCount)
+			for i, v := range group[:cell.ObservationCount] {
+				numbers[i] = v.Value
+			}
+			cell.Mean, _, _, _ = summarizeNumbers(numbers)
+		}
 		cell.Repeated = cell.ObservationCount > 1
 		if cell.Repeated {
 			repeated = append(repeated, cell.CellKey)
@@ -173,7 +157,7 @@ func collapseCells(row domain.CompareRow, stat domain.CompareMetricStat, out *do
 	}
 	b.UniqueCellCount = len(b.Cells)
 	b.CellMean, b.CellStd, _, _ = summarizeNumbers(means)
-	if len(repeated) > 0 {
+	if out != nil && len(repeated) > 0 {
 		slices.Sort(ids)
 		out.Limitations = append(out.Limitations, domain.CompareLimitation{
 			Kind: domain.LimitationRepeatedCellObservations, VariantName: row.VariantName, CohortID: row.CohortID, ArmName: row.ArmName, GroupValues: row.GroupValues,
@@ -247,7 +231,10 @@ func findMissingMetrics(row domain.CompareRow, names []string, flat *flatCache, 
 	}
 }
 
-func pairCells(candidate, base domain.CompareMetricCellBreakdown, out *domain.CompareInterpretation) (domain.PairedMetricComparison, bool) {
+// pairedMeanDelta uses one mean per matched residual cell. Returning the
+// limitations keeps interpretation and acceptance independent of call order.
+func pairedMeanDelta(candidate, base domain.CompareMetricCellBreakdown) (domain.PairedMetricComparison, []domain.CompareLimitation, bool) {
+	var limits []domain.CompareLimitation
 	p := domain.PairedMetricComparison{
 		VariantName: candidate.VariantName, Revision: candidate.Revision, StepName: candidate.StepName, Metric: candidate.Metric,
 		BaselineVariant: base.VariantName, BaselineRevision: base.Revision,
@@ -269,11 +256,11 @@ func pairCells(candidate, base domain.CompareMetricCellBreakdown, out *domain.Co
 		delta := c.Mean - b.Mean
 		if math.IsInf(delta, 0) {
 			// Omitting just this cell would bias the paired summary.
-			out.Limitations = append(out.Limitations, domain.CompareLimitation{
+			limits = append(limits, domain.CompareLimitation{
 				Kind: domain.LimitationNullOrUndefinedMetric, VariantName: p.VariantName, CohortID: p.CohortID, ArmName: p.ArmName, GroupValues: p.GroupValues,
 				StepName: p.StepName, Metric: p.Metric, CellKeys: []string{c.CellKey}, Message: fmt.Sprintf("%s paired delta exceeds float64 range for cell %s", p.Metric, c.CellKey),
 			})
-			return domain.PairedMetricComparison{}, false
+			return domain.PairedMetricComparison{}, limits, false
 		}
 		deltas = append(deltas, delta)
 		switch {
@@ -294,14 +281,14 @@ func pairCells(candidate, base domain.CompareMetricCellBreakdown, out *domain.Co
 	p.PairedCellCount = len(deltas)
 	p.PairedMeanDelta, p.PairedStdDelta, p.MinDelta, p.MaxDelta = summarizeNumbers(deltas)
 	limit := func(kind domain.CompareLimitationKind, keys []string, message string) {
-		out.Limitations = append(out.Limitations, domain.CompareLimitation{
+		limits = append(limits, domain.CompareLimitation{
 			Kind: kind, VariantName: p.VariantName, CohortID: p.CohortID, ArmName: p.ArmName, GroupValues: p.GroupValues,
 			StepName: p.StepName, Metric: p.Metric, CellKeys: keys, Message: message,
 		})
 	}
 	if !isFiniteFloat(p.PairedMeanDelta) || !isFiniteFloat(p.PairedStdDelta) {
 		limit(domain.LimitationNullOrUndefinedMetric, nil, fmt.Sprintf("%s paired summary exceeds float64 range", p.Metric))
-		return domain.PairedMetricComparison{}, false
+		return domain.PairedMetricComparison{}, limits, false
 	}
 	if len(p.UnpairedCandidateCells)+len(p.UnpairedBaselineCells) > 0 {
 		keys := append(slices.Clone(p.UnpairedCandidateCells), p.UnpairedBaselineCells...)
@@ -333,7 +320,7 @@ func pairCells(candidate, base domain.CompareMetricCellBreakdown, out *domain.Co
 			shift := loo - mean
 			if !isFiniteFloat(loo) || !isFiniteFloat(shift) {
 				limit(domain.LimitationNullOrUndefinedMetric, []string{cell.CellKey}, fmt.Sprintf("%s leave-one-out delta exceeds float64 range for cell %s", p.Metric, cell.CellKey))
-				return domain.PairedMetricComparison{}, false
+				return domain.PairedMetricComparison{}, limits, false
 			}
 			entry := domain.LeaveOneCellOutDelta{
 				OmittedCellKey: cell.CellKey, OmittedMatrixVars: cell.MatrixVars, RemainingCellCount: p.PairedCellCount - 1,
@@ -351,7 +338,7 @@ func pairCells(candidate, base domain.CompareMetricCellBreakdown, out *domain.Co
 			limit(domain.LimitationSingleCellDriven, p.DriverCells, strings.Join(drivers, ", "))
 		}
 	}
-	return p, true
+	return p, limits, true
 }
 
 func isFiniteFloat(v float64) bool {
@@ -410,6 +397,8 @@ func assessSideEffects(row, baseline domain.CompareRow, paired map[string]domain
 				}
 				a.ConditionStatus, a.ObservedConditions = checkConditions(c, contributors, flat)
 			}
+			direction := metricDirection(name, r.MetricDirections[name], c.Comparator)
+			worsened := (direction == domain.MetricDirectionHigherIsBetter && pair.PairedMeanDelta < -1e-12) || (direction == domain.MetricDirectionLowerIsBetter && pair.PairedMeanDelta > 1e-12)
 			var kind domain.CompareLimitationKind
 			switch {
 			case stat.Count == 0:
@@ -420,9 +409,14 @@ func assessSideEffects(row, baseline domain.CompareRow, paired map[string]domain
 			case a.ConditionStatus == "unverified":
 				kind, a.Status = domain.LimitationOperatingPointUnverified, "unverified"
 				a.Message = conditionMessage(c, a.ConditionStatus, a.ObservedConditions)
+			case a.DeclaredSideEffect && !c.Comparator.Valid() && direction == "" && pair.PositiveCount+pair.NegativeCount > 0:
+				a.Status, a.Message = "unverified", fmt.Sprintf("%s changed by %.6g across paired cells with no known metric direction", name, pair.PairedMeanDelta)
+				if pair.PairedMeanDelta == 0 {
+					a.Message = fmt.Sprintf("%s changes cancel across paired cells with no known metric direction", name)
+				}
 			case c.AgainstBaseline && grouped:
 				// A group-by sweep judges no against_baseline threshold, but a declared side effect can still worsen.
-				if a.DeclaredSideEffect && pair.PairedCellCount > 0 && worsened(name, c.Comparator, pair.PairedMeanDelta) {
+				if a.DeclaredSideEffect && pair.PairedCellCount > 0 && worsened {
 					kind, a.Status = domain.LimitationSideEffectRegression, "regressed"
 					a.Message = fmt.Sprintf("%s worsened by %.6g across paired cells", name, pair.PairedMeanDelta)
 				} else {
@@ -436,7 +430,7 @@ func assessSideEffects(row, baseline domain.CompareRow, paired map[string]domain
 					value = pair.PairedMeanDelta
 				}
 				if c.Comparator.Valid() && !meetsThreshold(c, value) {
-					if c.AgainstBaseline || (pair.PairedCellCount > 0 && worsened(name, c.Comparator, pair.PairedMeanDelta)) {
+					if c.AgainstBaseline || (pair.PairedCellCount > 0 && worsened) {
 						kind, a.Status = domain.LimitationSideEffectRegression, "regressed"
 						a.Message = fmt.Sprintf("%s value %.6g fails %s %.6g", name, value, c.Comparator, c.Threshold)
 					} else {
@@ -447,7 +441,7 @@ func assessSideEffects(row, baseline domain.CompareRow, paired map[string]domain
 							a.Message = fmt.Sprintf("%s absolute value %.6g fails %s %.6g", name, value, c.Comparator, c.Threshold)
 						}
 					}
-				} else if a.DeclaredSideEffect && pair.PairedCellCount > 0 && worsened(name, c.Comparator, pair.PairedMeanDelta) {
+				} else if a.DeclaredSideEffect && pair.PairedCellCount > 0 && worsened {
 					kind, a.Status = domain.LimitationSideEffectRegression, "regressed"
 					a.Message = fmt.Sprintf("%s worsened by %.6g across paired cells", name, pair.PairedMeanDelta)
 				}
@@ -463,22 +457,19 @@ func assessSideEffects(row, baseline domain.CompareRow, paired map[string]domain
 	}
 }
 
-// Use the declared direction first. Without one, only infer direction for
-// metrics with a known polarity. An arbitrary delta need not be a regression.
-func worsened(name string, comparator domain.MetricComparator, delta float64) bool {
-	switch comparator {
-	case domain.MetricComparatorLT, domain.MetricComparatorLTE:
-		return delta > 1e-12
-	case domain.MetricComparatorGT, domain.MetricComparatorGTE:
-		return delta < -1e-12
-	case domain.MetricComparatorEQ:
-		return false
+// Explicit plan directions override name heuristics. Equality alone implies no polarity.
+func metricDirection(name string, declared domain.MetricDirection, comparator domain.MetricComparator) domain.MetricDirection {
+	if declared != "" {
+		return declared
+	}
+	if comparator.Valid() {
+		return comparator.Direction()
 	}
 	switch strings.ToLower(name) {
 	case "fpr", "false_positive_rate", "loss", "error", "error_rate", "latency", "latency_ms":
-		return delta > 1e-12
+		return domain.MetricDirectionLowerIsBetter
 	case "accuracy", "precision", "recall", "f1", "map", "map@0.5":
-		return delta < -1e-12
+		return domain.MetricDirectionHigherIsBetter
 	}
-	return false
+	return ""
 }

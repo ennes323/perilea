@@ -72,7 +72,8 @@ func (s RunScope) Valid() bool {
 type RunStatus string
 
 const (
-	RunStatusQueued    RunStatus = "queued"
+	RunStatusQueued RunStatus = "queued"
+	// RunStatusBlocked is a read-only legacy run status.
 	RunStatusBlocked   RunStatus = "blocked"
 	RunStatusAssigned  RunStatus = "assigned"
 	RunStatusPreparing RunStatus = "preparing"

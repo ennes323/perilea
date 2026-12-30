@@ -65,10 +65,6 @@ func appendEvent(ctx context.Context, tx *Tx, ev domain.Event) (domain.Event, er
 	return ev, nil
 }
 
-func (s *Store) ListEvents(ctx context.Context, afterSeq int64, limit int) ([]domain.Event, error) {
-	return s.ListEventsFiltered(ctx, EventFilter{AfterSeq: afterSeq, Limit: limit})
-}
-
 type EventFilter struct {
 	AfterSeq     int64
 	PlanID       string

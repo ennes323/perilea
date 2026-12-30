@@ -50,8 +50,10 @@ func manageArtifact(ctx context.Context, client artifactClient, in artifactInput
 		}
 		return client.ListArtifacts(ctx, in.RunID)
 	case "pin", "unpin":
-		if in.ArtifactID == "" && (in.RunID == "" || in.Name == "") {
-			return nil, fmt.Errorf("%s requires artifact_id or run_id and name", in.Action)
+		byID := in.ArtifactID != "" && in.RunID == "" && in.Name == ""
+		byName := in.ArtifactID == "" && in.RunID != "" && in.Name != ""
+		if !byID && !byName {
+			return nil, fmt.Errorf("%w: %s requires artifact_id or run_id and name, exclusively", domain.ErrInvalidArgument, in.Action)
 		}
 		return client.PinArtifact(ctx, transport.PinArtifactRequest{
 			ArtifactID: in.ArtifactID, RunID: in.RunID, Name: in.Name, Pinned: in.Action == "pin",

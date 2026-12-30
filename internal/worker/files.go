@@ -186,6 +186,162 @@ func (w *Worker) FetchRunFile(ctx context.Context, id, relPath string, dst io.Wr
 	return err
 }
 
+// openRunOutputs pins both directories before resolving any user-supplied path.
+// A missing out/ is distinct from a missing run.
+func (w *Worker) openRunOutputs(id string) (*os.Root, error) {
+	if !validRunID(id) {
+		return nil, fmt.Errorf("%w: invalid run ID %q", domain.ErrInvalidArgument, id)
+	}
+	runs, err := os.OpenRoot(w.runsDir)
+	if err != nil {
+		return nil, err
+	}
+	defer runs.Close()
+	info, err := runs.Lstat(id)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("%w: run %q", domain.ErrNotFound, id)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("%w: run path is not a directory: %q", domain.ErrInvalidArgument, id)
+	}
+	run, err := openOutputDirectory(runs, id, info)
+	if err != nil {
+		return nil, err
+	}
+	defer run.Close()
+	info, err = run.Lstat("out")
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("%w: out is not a directory", domain.ErrInvalidArgument)
+	}
+	return openOutputDirectory(run, "out", info)
+}
+
+func (w *Worker) ListRunOutputs(ctx context.Context, runID string) (transport.RunOutputsListResponse, error) {
+	resp := transport.RunOutputsListResponse{RunID: runID, Source: "worker", NonEvidence: true, Files: []string{}}
+	out, err := w.openRunOutputs(runID)
+	if errors.Is(err, os.ErrPermission) {
+		resp.Warnings = []string{"cannot read output directory: permission denied"}
+		return resp, nil
+	}
+	if err != nil || out == nil {
+		return resp, err
+	}
+	defer out.Close()
+	err = listOutputDir(ctx, out, "", &resp)
+	return resp, err
+}
+
+func listOutputDir(ctx context.Context, dir *os.Root, prefix string, resp *transport.RunOutputsListResponse) error {
+	warn := func(path string, err error) {
+		if len(resp.Warnings) < transport.MaxOutputListEntries {
+			resp.Warnings = append(resp.Warnings, fmt.Sprintf("skipping %q: %v", path, err))
+		} else {
+			resp.Truncated = true
+		}
+	}
+	f, err := dir.Open(".")
+	if err != nil {
+		warn(prefix, err)
+		return nil
+	}
+	defer f.Close()
+	// Bound memory even for a single directory containing millions of files.
+	// Keep the lexically first paths independent of directory iteration order.
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		entries, readErr := f.ReadDir(128)
+		for _, entry := range entries {
+			name := entry.Name()
+			path := prefix + name
+			if err := validateOutputRelPath(name); err != nil {
+				warn(path, err)
+				continue
+			}
+			info, err := dir.Lstat(name)
+			if err != nil {
+				warn(path, err)
+				continue
+			}
+			if info.IsDir() {
+				sub, err := openOutputDirectory(dir, name, info)
+				if err != nil {
+					warn(path, err)
+					continue
+				}
+				err = listOutputDir(ctx, sub, path+"/", resp)
+				sub.Close()
+				if err != nil {
+					return err
+				}
+			} else if info.Mode().IsRegular() {
+				file, _, err := openFileIn(dir, name)
+				if err != nil {
+					warn(path, err)
+					continue
+				}
+				file.Close()
+				i, _ := slices.BinarySearch(resp.Files, path)
+				if len(resp.Files) == transport.MaxOutputListEntries {
+					resp.Truncated = true
+					if i == len(resp.Files) {
+						continue
+					}
+					resp.Files = resp.Files[:len(resp.Files)-1]
+				}
+				resp.Files = slices.Insert(resp.Files, i, path)
+			}
+		}
+		if readErr != nil {
+			if !errors.Is(readErr, io.EOF) {
+				warn(prefix, readErr)
+			}
+			return nil
+		}
+	}
+}
+
+func (w *Worker) TailRunOutput(ctx context.Context, runID string, req transport.RunOutputTailRequest) (transport.RunOutputTailResponse, error) {
+	var resp transport.RunOutputTailResponse
+	if err := req.Validate(); err != nil {
+		return resp, err
+	}
+	if err := ctx.Err(); err != nil {
+		return resp, err
+	}
+	out, err := w.openRunOutputs(runID)
+	if err != nil {
+		return resp, err
+	}
+	if out == nil {
+		return resp, fmt.Errorf("%w: file %q", domain.ErrNotFound, req.Path)
+	}
+	defer out.Close()
+	// Avoid opening known devices. openFileIn uses O_NONBLOCK and rechecks
+	// the actual descriptor in case a writer replaced the entry after Stat.
+	if info, err := out.Stat(req.Path); err == nil && !info.Mode().IsRegular() {
+		return resp, fmt.Errorf("%w: file %q is not regular", domain.ErrInvalidArgument, req.Path)
+	}
+	file, info, err := openFileIn(out, req.Path)
+	if err != nil {
+		return resp, err
+	}
+	defer file.Close()
+	resp, err = transport.ReadOutputTail(file, info.Size(), req)
+	resp.RunID, resp.Source = runID, "worker"
+	return resp, err
+}
+
 func (w *Worker) DeleteRunOutputs(ctx context.Context, runID string, req transport.DeleteRunOutputsRequest) (transport.DeleteRunOutputsResponse, error) {
 	response := transport.DeleteRunOutputsResponse{RunID: runID}
 	if !validRunID(runID) {
@@ -222,8 +378,8 @@ func (w *Worker) DeleteRunOutputs(ctx context.Context, runID string, req transpo
 		return response, fmt.Errorf("%w: run path is not a directory: %q", domain.ErrInvalidArgument, runID)
 	}
 
-	lock, _ := w.runLocks.LoadOrStore(runID, &sync.Mutex{})
-	runLock := lock.(*sync.Mutex)
+	runLock := w.retainRunMutex(runID)
+	defer w.releaseRunMutex(runID)
 	runLock.Lock()
 	defer runLock.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -234,17 +390,69 @@ func (w *Worker) DeleteRunOutputs(ctx context.Context, runID string, req transpo
 		return response, err
 	}
 	defer root.Close()
+	// Lock the pinned directory itself. A shim can still own it after
+	// publishing its exit, even across a Worker restart.
+	lease, err := root.Open(".")
+	if err != nil {
+		return response, err
+	}
+	defer lease.Close()
+	if err := syscall.Flock(int(lease.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return response, fmt.Errorf("%w: run %q directory is in use", domain.ErrConflict, runID)
+		}
+		return response, err
+	}
 	state, exit, err := readRunIn(root, runID)
 	if err != nil {
 		return response, err
+	}
+	if state.RunID != runID || (exit != nil && exit.RunID != "" && exit.RunID != runID) {
+		return response, fmt.Errorf("%w: control records disagree with run %q", domain.ErrConflict, runID)
 	}
 	if !state.Status.IsTerminal() {
 		return response, fmt.Errorf("%w: run %q is active (%s)", domain.ErrConflict, runID, state.Status)
 	}
 
+	// Legacy shims and surviving workload groups may have no lease.
+	if live, err := hostProcesses.liveShim(root.Name(), state.ShimPID); err != nil {
+		return response, err
+	} else if live {
+		return response, fmt.Errorf("%w: run %q has a live shim", domain.ErrConflict, runID)
+	}
+	if live, err := hostProcesses.liveWorkloadGroup(root.Name(), state); err != nil {
+		return response, err
+	} else if live {
+		return response, fmt.Errorf("%w: run %q has a live workload", domain.ErrConflict, runID)
+	}
+
 	if exit != nil {
-		if _, ok := w.scanRunOutputsAsync(ctx, runID, root.Name(), time.Now().Add(probeOutputWaitMax)); !ok {
+		outputs, ok := w.scanRunOutputsAsync(ctx, runID, root, info, time.Now().Add(probeOutputWaitMax))
+		if !ok {
 			return response, fmt.Errorf("%w: output scan incomplete for run %q", domain.ErrConflict, runID)
+		}
+		// Invalidate before the first mutation, even for a partial cleanup.
+		// Reserve the scan slot even when the derived cache is full.
+		w.scansMu.Lock()
+		if w.scans[runID] != nil {
+			w.scansMu.Unlock()
+			return response, fmt.Errorf("%w: output scan active for run %q", domain.ErrConflict, runID)
+		}
+		fence := &outputScanJob{done: make(chan struct{}), result: outputs, ok: true, pruning: true}
+		w.scans[runID] = fence
+		w.scansMu.Unlock()
+		defer func() {
+			w.scansMu.Lock()
+			w.outputCache.Delete(runID)
+			delete(w.scans, runID)
+			close(fence.done)
+			w.scansMu.Unlock()
+		}()
+		if err := root.Remove(outputsFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return response, err
+		}
+		if outputs.Warning != "" {
+			return response, fmt.Errorf("%w: run %q: %s", domain.ErrConflict, runID, outputs.Warning)
 		}
 	}
 
@@ -398,7 +606,7 @@ func openOutputDirectory(parent *os.Root, name string, expected os.FileInfo) (*o
 	if err != nil {
 		return nil, err
 	}
-	return nil, fmt.Errorf("%w: directory %q changed during output cleanup", domain.ErrConflict, name)
+	return nil, fmt.Errorf("%w: directory %q changed during output access", domain.ErrConflict, name)
 }
 
 func pruneRunOutputDir(ctx context.Context, dir *os.Root, relDir string, requested, retained map[string]bool, response *transport.DeleteRunOutputsResponse) (bool, error) {

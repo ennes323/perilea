@@ -2,22 +2,26 @@ package hub
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
+	"strings"
 
 	"golang.org/x/sys/unix"
 
 	"github.com/ennes323/perilea/internal/domain"
 	"github.com/ennes323/perilea/internal/store"
-	"github.com/ennes323/perilea/internal/syncer"
+
 	"github.com/ennes323/perilea/internal/transport"
 )
 
 func (h *Hub) PinArtifact(ctx context.Context, req transport.PinArtifactRequest) (domain.Artifact, error) {
+	if req.ArtifactID != "" && (req.RunID != "" || req.Name != "") {
+		return domain.Artifact{}, fmt.Errorf("%w: artifact ID and run/name selectors are mutually exclusive", domain.ErrInvalidArgument)
+	}
 	if req.ArtifactID == "" {
 		if req.RunID == "" || req.Name == "" {
 			return domain.Artifact{}, fmt.Errorf("%w: artifact ID or run ID and name are required", domain.ErrInvalidArgument)
@@ -96,7 +100,10 @@ func (h *Hub) PullArtifact(ctx context.Context, req transport.PullArtifactReques
 		return domain.Artifact{}, err
 	}
 	defer root.Close()
-	path, _, stale := h.presentHubArtifact(root, artifact)
+	path, _, stale := h.presentHubArtifact(ctx, root, artifact)
+	if err := ctx.Err(); err != nil {
+		return domain.Artifact{}, err
+	}
 	// Clear them before the transfer, which can fail.
 	if err := h.clearStaleHubLocations(ctx, stale, path); err != nil {
 		return domain.Artifact{}, err
@@ -118,13 +125,15 @@ func (h *Hub) PullArtifact(ctx context.Context, req transport.PullArtifactReques
 // pullFromWorkers tries each node with a present copy until one transfer succeeds.
 func (h *Hub) pullFromWorkers(ctx context.Context, artifact domain.Artifact) error {
 	failure := fmt.Errorf("%w: no present worker location for artifact %q of run %s", domain.ErrNotFound, artifact.Name, artifact.RunID)
+	tried := make(map[string]bool)
 	for _, loc := range artifact.Locations {
-		if loc.LocationKind != domain.ArtifactLocationKindWorker || loc.State != domain.ArtifactLocationStatePresent {
+		if loc.LocationKind != domain.ArtifactLocationKindWorker || loc.State != domain.ArtifactLocationStatePresent || tried[loc.NodeID] {
 			continue
 		}
+		tried[loc.NodeID] = true
 		node, err := h.artifactNode(ctx, loc.NodeID)
 		if err == nil {
-			_, _, err = h.pullHubArtifact(ctx, ctx, node, artifact)
+			_, _, _, err = h.pullHubArtifact(ctx, ctx, node, artifact)
 			if err == nil {
 				return nil
 			}
@@ -135,7 +144,7 @@ func (h *Hub) pullFromWorkers(ctx context.Context, artifact domain.Artifact) err
 }
 
 // presentHubArtifact finds a verified Hub copy among the locations of artifact and lists the Hub locations that lack one.
-func (h *Hub) presentHubArtifact(root *os.Root, artifact domain.Artifact) (string, blobVersion, []domain.ArtifactLocation) {
+func (h *Hub) presentHubArtifact(ctx context.Context, root *os.Root, artifact domain.Artifact) (string, blobVersion, []domain.ArtifactLocation) {
 	var version blobVersion
 	var present string
 	var stale []domain.ArtifactLocation
@@ -147,7 +156,7 @@ func (h *Hub) presentHubArtifact(root *os.Root, artifact domain.Artifact) (strin
 		if err == nil {
 			info, statErr := root.Stat(rel)
 			if statErr == nil && info.Mode().IsRegular() {
-				if v, ok := validTeardownBlob(loc.AbsPath, artifact); ok {
+				if v, ok := validTeardownBlob(ctx, loc.AbsPath, artifact); ok {
 					if present == "" {
 						present, version = loc.AbsPath, v
 					}
@@ -179,11 +188,19 @@ type blobVersion struct {
 }
 
 func statBlob(path string) (blobVersion, bool) {
+	version, err := localBlobVersion(path)
+	return version, err == nil
+}
+
+func localBlobVersion(path string) (blobVersion, error) {
 	var st unix.Stat_t
-	if err := unix.Lstat(path, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return blobVersion{}, false
+	if err := unix.Lstat(path, &st); err != nil {
+		return blobVersion{}, &os.PathError{Op: "lstat", Path: path, Err: err}
 	}
-	return blobVersion{uint64(st.Dev), uint64(st.Ino), st.Size, st.Mtim.Nano(), st.Ctim.Nano()}, true
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return blobVersion{}, fmt.Errorf("%w: %q is not a regular file", domain.ErrInvalidArgument, path)
+	}
+	return blobVersion{uint64(st.Dev), uint64(st.Ino), st.Size, st.Mtim.Nano(), st.Ctim.Nano()}, nil
 }
 
 func (v blobVersion) matches(path string) bool {
@@ -191,13 +208,44 @@ func (v blobVersion) matches(path string) bool {
 	return ok && v == current
 }
 
-func validTeardownBlob(path string, artifact domain.Artifact) (blobVersion, bool) {
+func validTeardownBlob(ctx context.Context, path string, artifact domain.Artifact) (blobVersion, bool) {
 	version, ok := statBlob(path)
 	if !ok {
 		return blobVersion{}, false
 	}
-	hash, size, err := syncer.HashFile(path)
+	hash, size, err := hashRegularFile(ctx, path)
 	return version, err == nil && hash == artifact.SHA256 && size == artifact.SizeBytes && version.matches(path)
+}
+
+// Check the budget between reads without following a replaced blob symlink.
+func hashRegularFile(ctx context.Context, path string) (string, int64, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", 0, err
+	}
+	if !info.Mode().IsRegular() {
+		return "", 0, fmt.Errorf("%w: %q is not a regular file", domain.ErrInvalidArgument, path)
+	}
+	digest := sha256.New()
+	size, err := io.Copy(digest, contextReader{ctx, f})
+	return fmt.Sprintf("%x", digest.Sum(nil)), size, err
+}
+
+type contextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r contextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.r.Read(p)
 }
 
 func verifyArtifactBytes(artifact domain.Artifact, hash string, size int64) error {
@@ -211,18 +259,23 @@ func verifyArtifactBytes(artifact domain.Artifact, hash string, size int64) erro
 }
 
 // pullHubArtifact stores the copy that node holds in the blob cache and records the Hub location.
-func (h *Hub) pullHubArtifact(ctx, finalCtx context.Context, node domain.Node, artifact domain.Artifact) (string, blobVersion, error) {
+// The boolean reports a Worker transfer, excluding cache registration.
+func (h *Hub) pullHubArtifact(ctx, finalCtx context.Context, node domain.Node, artifact domain.Artifact) (string, blobVersion, bool, error) {
 	path, exists := h.blobs.Path(artifact.SHA256)
 	var version blobVersion
 	var valid bool
 	if exists {
-		version, valid = validTeardownBlob(path, artifact)
+		version, valid = validTeardownBlob(ctx, path, artifact)
 	}
-	if !valid {
+	if err := ctx.Err(); err != nil {
+		return "", blobVersion{}, false, err
+	}
+	transferred := !valid
+	if transferred {
 		var err error
 		path, err = h.downloadArtifactBlob(ctx, node, artifact)
 		if err != nil {
-			return "", blobVersion{}, err
+			return "", blobVersion{}, false, err
 		}
 		// BlobCache.Put verified the stream digest before atomic publication.
 		version, valid = statBlob(path)
@@ -230,7 +283,7 @@ func (h *Hub) pullHubArtifact(ctx, finalCtx context.Context, node domain.Node, a
 	}
 	for valid {
 		if err := ctx.Err(); err != nil {
-			return "", blobVersion{}, err
+			return "", blobVersion{}, false, err
 		}
 		h.reconcileMu.Lock()
 		if version.matches(path) {
@@ -238,15 +291,15 @@ func (h *Hub) pullHubArtifact(ctx, finalCtx context.Context, node domain.Node, a
 				ArtifactID: artifact.ID, LocationKind: domain.ArtifactLocationKindHub, AbsPath: path, State: domain.ArtifactLocationStatePresent,
 			})
 			h.reconcileMu.Unlock()
-			return path, version, err
+			return path, version, transferred, err
 		}
 		// Rehash outside the lock. Only a valid digest and size allow another
 		// iteration, which checks context and then matches the file version
 		// under lock before recording the location.
 		h.reconcileMu.Unlock()
-		version, valid = validTeardownBlob(path, artifact)
+		version, valid = validTeardownBlob(ctx, path, artifact)
 	}
-	return "", blobVersion{}, fmt.Errorf("artifact %q Hub blob %q changed before location commit", artifact.Name, path)
+	return "", blobVersion{}, false, fmt.Errorf("artifact %q Hub blob %q changed before location commit", artifact.Name, path)
 }
 
 type teardownWriter struct {
@@ -260,18 +313,40 @@ func (w *teardownWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func (h *Hub) downloadArtifactBlob(ctx context.Context, node domain.Node, artifact domain.Artifact) (string, error) {
-	index := slices.IndexFunc(artifact.Locations, func(loc domain.ArtifactLocation) bool {
-		return loc.LocationKind == domain.ArtifactLocationKindWorker && loc.NodeID == node.ID &&
-			loc.State == domain.ArtifactLocationStatePresent
-	})
-	if index < 0 {
-		return "", fmt.Errorf("%w: no present worker location for artifact %q", domain.ErrNotFound, artifact.Name)
-	}
-	rel, err := artifactRelativePath(filepath.Join(node.WorkRoot, "runs", artifact.RunID), artifact.Locations[index].AbsPath)
+// The physical run directory can differ from the artifact producer.
+func workerArtifactPath(node domain.Node, path string) (string, string, error) {
+	root := filepath.Join(node.WorkRoot, "runs")
+	relative, err := artifactRelativePath(root, path)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
+	id, rel, ok := strings.Cut(filepath.ToSlash(relative), "/")
+	if !ok || id == "" || id == "." || id == ".." || strings.ContainsAny(id, `/\`) || strings.Contains("/"+path+"/", "/../") {
+		return "", "", fmt.Errorf("%w: invalid worker artifact path %q", domain.ErrInvalidArgument, path)
+	}
+	return id, rel, nil
+}
+
+func (h *Hub) downloadArtifactBlob(ctx context.Context, node domain.Node, artifact domain.Artifact) (string, error) {
+	failure := fmt.Errorf("%w: no present worker location for artifact %q", domain.ErrNotFound, artifact.Name)
+	for _, loc := range artifact.Locations {
+		if loc.LocationKind != domain.ArtifactLocationKindWorker || loc.NodeID != node.ID || loc.State != domain.ArtifactLocationStatePresent {
+			continue
+		}
+		id, rel, err := workerArtifactPath(node, loc.AbsPath)
+		if err != nil {
+			return "", err
+		}
+		path, err := h.downloadArtifactLocation(ctx, node, artifact, id, rel)
+		if err == nil || ctx.Err() != nil {
+			return path, err
+		}
+		failure = err
+	}
+	return "", failure
+}
+
+func (h *Hub) downloadArtifactLocation(ctx context.Context, node domain.Node, artifact domain.Artifact, id, rel string) (string, error) {
 	var path string
 	var used *workerConnection
 	download := func() error {
@@ -279,7 +354,7 @@ func (h *Hub) downloadArtifactBlob(ctx context.Context, node domain.Node, artifa
 			used = worker
 			return streamPipe(ctx, func(ctx context.Context, dst io.Writer) error {
 				out := &teardownWriter{Writer: transferWriter{dst, progress}}
-				if err := worker.FetchRunFile(ctx, artifact.RunID, filepath.ToSlash(rel), out); err != nil {
+				if err := worker.FetchRunFile(ctx, id, rel, out); err != nil {
 					return err
 				}
 				if out.size != artifact.SizeBytes {
@@ -293,7 +368,7 @@ func (h *Hub) downloadArtifactBlob(ctx context.Context, node domain.Node, artifa
 			})
 		})
 	}
-	err = download()
+	err := download()
 	if errors.Is(err, context.Canceled) && ctx.Err() == nil {
 		next, connectErr := h.workerFor(ctx, node)
 		if connectErr != nil {
@@ -370,6 +445,7 @@ func (h *Hub) FetchArtifact(ctx context.Context, runID, name string, dst io.Writ
 			return err
 		}
 	}
+	var failure error
 	for _, loc := range locs {
 		if loc.State != domain.ArtifactLocationStatePresent || loc.LocationKind != domain.ArtifactLocationKindWorker {
 			continue
@@ -381,24 +457,57 @@ func (h *Hub) FetchArtifact(ctx context.Context, runID, name string, dst io.Writ
 		if err != nil {
 			return err
 		}
-		if node.Mode == domain.NodeModeLocal {
+		id, rel, err := workerArtifactPath(node, loc.AbsPath)
+		if err != nil {
+			return err
+		}
+		if node.Mode == domain.NodeModeLocal && id == runID {
 			err := streamArtifactFile(ctx, node.WorkRoot, loc.AbsPath, dst)
 			if !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
 		}
-		rel, err := artifactRelativePath(filepath.Join(node.WorkRoot, "runs", runID), loc.AbsPath)
-		if err != nil {
+		// Verify each candidate before exposing bytes. A short or corrupt
+		// copy must not contaminate the stream from the next location.
+		tmp, err := h.fetchWorkerArtifact(ctx, node, artifact, id, rel)
+		if err == nil {
+			defer tmp.Close()
+			_, err = io.Copy(dst, contextReader{ctx, io.NewSectionReader(tmp, 0, artifact.SizeBytes)})
 			return err
 		}
-		err = h.bulkTransfer(ctx, node, false, func(ctx context.Context, worker *workerConnection, progress func()) error {
-			return worker.FetchRunFile(ctx, runID, filepath.ToSlash(rel), transferWriter{dst, progress})
-		})
-		if !errors.Is(err, domain.ErrNotFound) {
+		if ctx.Err() != nil {
 			return err
+		}
+		if !errors.Is(err, domain.ErrNotFound) {
+			failure = err
 		}
 	}
+	if failure != nil {
+		return failure
+	}
 	return fmt.Errorf("%w: no available location for artifact %q of run %s", domain.ErrNotFound, name, runID)
+}
+
+func (h *Hub) fetchWorkerArtifact(ctx context.Context, node domain.Node, artifact domain.Artifact, id, rel string) (*os.File, error) {
+	tmp, err := os.CreateTemp(h.cfg.HubHome, ".fetch-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.Remove(tmp.Name())
+
+	digest := sha256.New()
+	out := &teardownWriter{Writer: io.MultiWriter(tmp, digest)}
+	err = h.bulkTransfer(ctx, node, false, func(ctx context.Context, worker *workerConnection, progress func()) error {
+		return worker.FetchRunFile(ctx, id, rel, transferWriter{out, progress})
+	})
+	if err == nil {
+		err = verifyArtifactBytes(artifact, fmt.Sprintf("%x", digest.Sum(nil)), out.size)
+	}
+	if err != nil {
+		tmp.Close()
+		return nil, err
+	}
+	return tmp, nil
 }
 
 func (h *Hub) CheckoutRun(ctx context.Context, runID string, dst io.Writer) error {

@@ -14,6 +14,7 @@ type researchService struct {
 	git      *gitstore.Store
 	home     string
 	evidence *evidenceCache
+	inputs   *conclusionInputs // only for transactional comparisons
 }
 
 func (h *Hub) research() *researchService {

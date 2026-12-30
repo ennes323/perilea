@@ -16,7 +16,8 @@ import (
 type workerRegistry struct {
 	mu           sync.Mutex
 	clients      map[string]*workerConnection
-	bulk         map[string]*bulkQueue // Keyed by node ID across connection generations.
+	retired      map[*workerConnection]bool // Removed from clients, still serving admitted bulk calls.
+	bulk         map[string]*bulkQueue      // Keyed by node ID across connection generations.
 	versionSkews map[string]map[string]bool
 	ephemeralOps map[string]ephemeralOperation
 }
@@ -28,9 +29,11 @@ type workerConnection struct {
 	mode      domain.NodeMode
 	workRoot  string
 	sshTarget string
-	// registry.mu protects cache and version.
-	cache   transport.WorkerCacheSummary
-	version string
+	// registry.mu protects the probe sequence, cache and version.
+	probeSeq  uint64
+	cache     transport.WorkerCacheSummary
+	version   string
+	bulkUsers int
 }
 
 func (r *workerRegistry) workerFor(ctx context.Context, node domain.Node, ledger *store.Store, factory func(domain.Node) (WorkerRPC, error)) (*workerConnection, error) {
@@ -78,7 +81,7 @@ func (r *workerRegistry) workerFor(ctx context.Context, node domain.Node, ledger
 	}
 	r.mu.Unlock()
 	if old != nil {
-		_ = closeWorker(old.WorkerRPC)
+		r.retire(old)
 	}
 	return conn, err
 }
@@ -120,32 +123,77 @@ func (r *workerRegistry) installRegistered(node domain.Node, instanceID string, 
 	return candidate, old
 }
 
-func (r *workerRegistry) installUpgrade(id string, candidate *workerConnection) (previous *workerConnection, installed bool) {
+// Do not replace a newer connection installed during upgrade preflight.
+func (r *workerRegistry) installUpgrade(id string, candidate *workerConnection) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.clients == nil {
-		return nil, false
+	if r.clients == nil || r.clients[id] != nil {
+		return false
 	}
-	previous = r.clients[id]
 	r.clients[id] = candidate
-	return previous, true
+	return true
 }
 
 // Closing an SSH client tears down both pools. Let the control pool redial
 // while bulk requests are live, unless the endpoint itself is going away.
 func (r *workerRegistry) evict(node domain.Node, conn *workerConnection, force bool) {
+	r.evictUnlessNewer(node, conn, force, 0)
+}
+
+// Check the generation and the successful probe sequence in the same critical section.
+func (r *workerRegistry) evictUnlessNewer(node domain.Node, conn *workerConnection, force bool, seq uint64) {
 	r.mu.Lock()
 	if !force && r.bulk[node.ID] != nil {
 		r.mu.Unlock()
 		return
 	}
-	if r.clients[node.ID] != conn || conn == nil {
+	if r.clients[node.ID] != conn || conn == nil || seq != 0 && conn.probeSeq > seq {
 		r.mu.Unlock()
 		return
 	}
 	delete(r.clients, node.ID)
 	r.mu.Unlock()
-	_ = closeWorker(conn.WorkerRPC)
+	r.retire(conn)
+}
+
+// A connection can be retired between workerFor and bulk admission. Take a
+// reference only if this exact generation still owns the endpoint.
+func (r *workerRegistry) beginBulk(id string, conn *workerConnection) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.clients[id] != conn {
+		return false
+	}
+	conn.bulkUsers++
+	return true
+}
+
+func (r *workerRegistry) endBulk(conn *workerConnection) {
+	r.mu.Lock()
+	conn.bulkUsers--
+	closeNow := conn.bulkUsers == 0 && r.retired[conn]
+	if closeNow {
+		delete(r.retired, conn)
+	}
+	r.mu.Unlock()
+	if closeNow {
+		_ = closeWorker(conn.WorkerRPC)
+	}
+}
+
+func (r *workerRegistry) retire(conn *workerConnection) {
+	r.mu.Lock()
+	deferClose := r.clients != nil && conn.bulkUsers != 0
+	if deferClose {
+		if r.retired == nil {
+			r.retired = make(map[*workerConnection]bool)
+		}
+		r.retired[conn] = true
+	}
+	r.mu.Unlock()
+	if !deferClose {
+		_ = closeWorker(conn.WorkerRPC)
+	}
 }
 
 func closeWorker(worker WorkerRPC) error {
@@ -153,6 +201,17 @@ func closeWorker(worker WorkerRPC) error {
 		return closer.Close()
 	}
 	return nil
+}
+
+func (r *workerRegistry) cleanupInProgress() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, op := range r.ephemeralOps {
+		if op == ephemeralCleaning {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *workerRegistry) ephemeralOperation(name string) ephemeralOperation {
@@ -210,15 +269,22 @@ func (r *workerRegistry) workerVersion(node domain.Node, expected *workerConnect
 	return ""
 }
 
-// Record the probe and reserve the skew event across connection generations.
-func (r *workerRegistry) recordProbe(id string, worker *workerConnection, probe transport.WorkerProbe, hubVersion string) bool {
+// Connection metadata is useful even for a freshly installed connection
+// whose observation is too old to update the node ledger.
+func (r *workerRegistry) setWorkerProbe(worker *workerConnection, seq uint64, probe transport.WorkerProbe) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if worker == nil || r.clients[id] != worker {
+	if worker != nil && seq > worker.probeSeq {
+		worker.probeSeq, worker.cache, worker.version = seq, probe.Cache, probe.Version
+	}
+}
+
+func (r *workerRegistry) reserveSkew(id string, worker *workerConnection, seq uint64, version, hubVersion string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if worker == nil || r.clients[id] != worker || worker.probeSeq != seq {
 		return false
 	}
-	worker.cache, worker.version = probe.Cache, probe.Version
-	version := probe.Version
 	if version == "" || version == hubVersion || r.versionSkews[id][version] {
 		return false
 	}
@@ -304,9 +370,12 @@ func (r *workerRegistry) acquireBulk(ctx context.Context, nodeID string, complet
 func (r *workerRegistry) Close() error {
 	var err error
 	r.mu.Lock()
-	clients := r.clients
-	r.clients = nil
+	clients, retired := r.clients, r.retired
+	r.clients, r.retired = nil, nil
 	r.mu.Unlock()
+	for conn := range retired {
+		err = errors.Join(err, closeWorker(conn.WorkerRPC))
+	}
 	for _, conn := range clients {
 		err = errors.Join(err, closeWorker(conn.WorkerRPC))
 	}

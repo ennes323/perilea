@@ -2,11 +2,13 @@ package mcp
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"slices"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -24,6 +26,7 @@ type experimentInput struct {
 	BaseWeights           []domain.BaseWeightSpec `json:"base_weights,omitempty"`
 	ResultFiles           []string                `json:"result_files,omitempty"`
 	Env                   map[string]string       `json:"env,omitempty"`
+	IgnoreArgs            []string                `json:"ignore_args,omitempty" jsonschema:"Alias of fingerprint_ignore_args"`
 	FingerprintIgnoreArgs []string                `json:"fingerprint_ignore_args,omitempty"`
 }
 
@@ -65,6 +68,7 @@ type planInput struct {
 	ClientRequestID string          `json:"client_request_id,omitempty" jsonschema:"Idempotency key for plan submission"`
 	Spec            domain.PlanSpec `json:"spec"`
 	DryRun          bool            `json:"dry_run,omitempty"`
+	Scratch         bool            `json:"scratch,omitempty" jsonschema:"Rehearse the DAG without formal evidence or reuse"`
 }
 
 // UnmarshalJSON keeps matrix numbers exact; the SDK decodes tool arguments with float64 numbers.
@@ -89,6 +93,7 @@ func (in *planInput) UnmarshalJSON(data []byte) error {
 }
 
 type controlInput struct {
+	ForceRelease   bool                    `json:"force_release,omitempty" jsonschema:"Explicitly release unresolved lost-run ownership (mark_lost only)"`
 	Action         transport.ControlAction `json:"action" jsonschema:"One of pause, resume, cancel, retry, mark_lost"`
 	PlanID         string                  `json:"plan_id,omitempty"`
 	RunID          string                  `json:"run_id,omitempty"`
@@ -98,9 +103,62 @@ type controlInput struct {
 }
 
 type logsInput struct {
-	RunID     string `json:"run_id"`
-	TailLines int    `json:"tail_lines,omitempty"`
-	Grep      string `json:"grep,omitempty" jsonschema:"Regular expression to match log lines"`
+	RunID     string  `json:"run_id"`
+	TailLines *int    `json:"tail_lines,omitempty" jsonschema:"Maximum lines (default 100 for logs or 20 for file)"`
+	Grep      *string `json:"grep,omitempty" jsonschema:"Regular expression for the run log only"`
+	ListFiles bool    `json:"list_files,omitempty" jsonschema:"List files under out/ instead of reading a tail"`
+	File      *string `json:"file,omitempty" jsonschema:"Relative path under out/ (up to 64 KiB)"`
+	Raw       bool    `json:"raw,omitempty" jsonschema:"Preserve carriage returns in the returned text"`
+	Follow    bool    `json:"follow,omitempty" jsonschema:"Streaming is unsupported and true is rejected"`
+}
+
+func (in logsInput) read(ctx context.Context, client toolClient) (any, error) {
+	if in.Follow {
+		return nil, fmt.Errorf("%w: logs_tail does not support follow", domain.ErrInvalidArgument)
+	}
+	if in.ListFiles {
+		if in.File != nil || in.Grep != nil || in.TailLines != nil || in.Raw {
+			return nil, fmt.Errorf("%w: list_files cannot be combined with file, grep, tail_lines or raw", domain.ErrInvalidArgument)
+		}
+		return client.ListRunOutputs(ctx, in.RunID)
+	}
+	var req transport.LogsTailRequest
+	if in.TailLines != nil {
+		req.TailLines = *in.TailLines
+	}
+	if in.File != nil {
+		if in.Grep != nil {
+			return nil, fmt.Errorf("%w: file cannot be combined with grep", domain.ErrInvalidArgument)
+		}
+		query := transport.RunOutputTailRequest{Path: *in.File, TailLines: req.TailLines}
+		if err := query.Validate(); err != nil {
+			return nil, err
+		}
+		result, err := client.TailRunOutput(ctx, in.RunID, query)
+		if err == nil && !in.Raw {
+			result.Content = transport.FoldCarriageReturns(result.Content)
+		}
+		return result, err
+	}
+	var filter *regexp.Regexp
+	if in.Grep != nil {
+		req.Grep = *in.Grep
+		if req.Grep != "" {
+			var err error
+			filter, err = regexp.Compile(req.Grep)
+			if err != nil {
+				return nil, fmt.Errorf("%w: grep: %v", domain.ErrInvalidArgument, err)
+			}
+		}
+	}
+	result, err := client.GetRunLogs(ctx, in.RunID, req)
+	if err == nil && !in.Raw {
+		result.Lines = slices.Clone(result.Lines)
+		for i, line := range result.Lines {
+			result.Lines[i] = transport.FoldCarriageReturnsMatching(line, filter)
+		}
+	}
+	return result, err
 }
 
 type waitInput struct {
@@ -109,14 +167,26 @@ type waitInput struct {
 	RunID          string `json:"run_id,omitempty"`
 	ExperimentID   string `json:"experiment_id,omitempty"`
 	TimeoutSeconds int    `json:"timeout_seconds,omitempty" jsonschema:"Defaults to 30 seconds when zero or omitted"`
+	Payload        string `json:"payload,omitempty" jsonschema:"summary (default) or full"`
+	Limit          int    `json:"limit,omitempty" jsonschema:"Maximum events, zero means unlimited. Continue after last_seq while has_more is true, even if terminal."`
+}
+
+type ledgerListInput struct {
+	Kind            string `json:"kind" jsonschema:"One of experiments, variants, plans, runs"`
+	ExperimentName  string `json:"experiment_name,omitempty" jsonschema:"Required for variants, optional for plans and runs, omit for experiments"`
+	IncludeArchived bool   `json:"include_archived,omitempty"`
+	Limit           int    `json:"limit,omitempty" jsonschema:"Maximum items, zero means unlimited"`
 }
 
 type briefInput struct {
 	ExperimentName string `json:"experiment_name"`
 	VariantName    string `json:"variant_name,omitempty"`
+	Detail         string `json:"detail,omitempty" jsonschema:"summary (default) or full"`
+	JudgmentID     string `json:"judgment_id,omitempty" jsonschema:"Return only this judgment in full detail"`
 }
 
 type compareInput struct {
+	PlanIDs         []string       `json:"plan_ids,omitempty" jsonschema:"Independent comparisons in this order. Excludes plan_id."`
 	ExperimentName  string         `json:"experiment_name"`
 	PlanID          string         `json:"plan_id,omitempty" jsonschema:"Restrict comparison to runs from this plan"`
 	BaselineVariant string         `json:"baseline_variant,omitempty"`
@@ -147,7 +217,9 @@ func (in *compareInput) UnmarshalJSON(data []byte) error {
 // Add guidance to the MCP schema without changing the Hub wire type.
 type concludeInput struct {
 	transport.ConcludeRequest
-	ClientRequestID string `json:"client_request_id,omitempty" jsonschema:"Ledger-wide unique ID for this judgment, e.g. <exp>-<var>-<id>. Reuse only for retries."`
+	Supersedes           *string `json:"supersedes,omitempty" jsonschema:"Alias of supersedes_judgment_id"`
+	SupersedesJudgmentID *string `json:"supersedes_judgment_id,omitempty"`
+	ClientRequestID      string  `json:"client_request_id,omitempty" jsonschema:"Ledger-wide unique ID for this judgment, e.g. <exp>-<var>-<id>. Reuse only for retries."`
 }
 
 // UnmarshalJSON keeps compare_query.baseline_value numbers exact.
@@ -194,10 +266,15 @@ func requireRepoPathSupport(ctx context.Context, client transport.HealthReader, 
 }
 
 type toolClient interface {
+	transport.RunOutputReader
 	artifactClient
 	UpsertExperiment(ctx context.Context, req transport.UpsertExperimentRequest) (domain.Experiment, error)
 	SnapshotVariant(ctx context.Context, req transport.SnapshotVariantRequest) (transport.SnapshotVariantResponse, error)
 	transport.ConclusionWriter
+	ListExperiments(context.Context, transport.LedgerListRequest) (transport.LedgerListResponse, error)
+	ListVariants(context.Context, transport.LedgerListRequest) (transport.LedgerListResponse, error)
+	ListPlans(context.Context, transport.LedgerListRequest) (transport.LedgerListResponse, error)
+	ListRunsPage(context.Context, transport.LedgerListRequest) (transport.LedgerListResponse, error)
 	ManageLedger(ctx context.Context, req transport.ManageLedgerRequest) (transport.ManageLedgerResponse, error)
 	Brief(ctx context.Context, req transport.BriefRequest) (domain.BriefReport, error)
 	ManageNode(ctx context.Context, req transport.ManageNodeRequest) (transport.ManageNodeResponse, error)
@@ -208,13 +285,23 @@ type toolClient interface {
 	GetStatus(ctx context.Context, req transport.StatusRequest) (domain.StatusSummary, error)
 	GetRunLogs(ctx context.Context, runID string, req transport.LogsTailRequest) (transport.LogsTailResponse, error)
 	WaitEvent(ctx context.Context, req transport.WaitEventRequest) (transport.WaitEventResponse, error)
+	CompareBatch(ctx context.Context, req transport.CompareBatchRequest) ([]transport.CompareBatchItem, error)
 	Compare(ctx context.Context, req transport.CompareRequest) (domain.CompareReport, error)
 	Diff(ctx context.Context, req transport.DiffRequest) (domain.DiffReport, error)
 }
 
 func registerTools(server *mcp.Server, client toolClient) {
-	addTool(server, "exp_upsert", "Create or update an experiment and its shared configuration.",
+	// HubClient checks scratch and conclude capabilities at the HTTP
+	// boundary. Embedded handlers need the same check before invocation.
+	_, checksWrites := client.(*transport.HubClient)
+	addTool(server, destructive, "exp_upsert", "Create or update an experiment and its shared configuration.",
 		func(ctx context.Context, in experimentInput) (domain.Experiment, error) {
+			if in.IgnoreArgs != nil {
+				if in.FingerprintIgnoreArgs != nil && !slices.Equal(in.IgnoreArgs, in.FingerprintIgnoreArgs) {
+					return domain.Experiment{}, fmt.Errorf("%w: conflicting ignore_args and fingerprint_ignore_args; use one spelling", domain.ErrInvalidArgument)
+				}
+				in.FingerprintIgnoreArgs = in.IgnoreArgs
+			}
 			return client.UpsertExperiment(ctx, transport.UpsertExperimentRequest{Experiment: domain.Experiment{
 				Name: in.Name, RepoPath: in.RepoPath, Note: in.Note,
 				Config: domain.ExperimentConfig{
@@ -223,7 +310,7 @@ func registerTools(server *mcp.Server, client toolClient) {
 				},
 			}})
 		})
-	addTool(server, "variant_snapshot", "Create an immutable variant revision from the working tree, a Git ref, or a smoke run.",
+	addTool(server, destructive, "variant_snapshot", "Create an immutable variant revision from the working tree, a Git ref, or a smoke run.",
 		func(ctx context.Context, in snapshotInput) (transport.SnapshotVariantResponse, error) {
 			if err := requireRepoPathSupport(ctx, client, in.RepoPath); err != nil {
 				return transport.SnapshotVariantResponse{}, err
@@ -235,17 +322,38 @@ func registerTools(server *mcp.Server, client toolClient) {
 				RepoPath: in.RepoPath,
 			})
 		})
-	addTool(server, "conclude", "Update an experiment or variant note or conclusion, optionally recording a structured judgment "+
+	addTool(server, destructive, "conclude", "Update an experiment or variant note or conclusion, optionally recording a structured judgment "+
 		"(decision, rationale, limitations, next_questions). Set evidence_id and compare_query to bind the judgment to the compared evidence. "+
 		"Use a ledger-wide unique client_request_id such as <exp>-<var>-<id> and reuse it only for retries. "+
 		"Set plan_id to link the judgment to a plan. To continue an earlier judgment, set supersedes_judgment_id, "+
 		"transition (initial, maintained, revised, or superseded), and transition_reason. compare_query may carry group_by "+
 		"and baseline_value to bind a group-by comparison, and include_archived when the compared evidence included archived variants. "+
 		"Set pin_artifacts to the checkpoints that the judgment adopts; they are pinned together with it. "+
-		"A checkpoint that exists only on a remote node needs artifact_manage pull first.",
+		"A checkpoint that exists only on a remote node needs artifact_manage pull first. "+
+		"Use more_evidence for up to seven additional {compare_query, evidence_id} references in this experiment.",
 		func(ctx context.Context, in concludeInput) (transport.ConcludeResponse, error) {
 			req := in.ConcludeRequest
+			if in.Supersedes != nil && in.SupersedesJudgmentID != nil && *in.Supersedes != *in.SupersedesJudgmentID {
+				return transport.ConcludeResponse{}, fmt.Errorf("%w: conflicting supersedes and supersedes_judgment_id; use one spelling", domain.ErrInvalidArgument)
+			}
+			if id := cmp.Or(in.Supersedes, in.SupersedesJudgmentID); id != nil {
+				req.SupersedesJudgmentID = *id
+			}
 			req.ClientRequestID = in.ClientRequestID
+			for i := range req.MoreEvidence {
+				q, err := req.MoreEvidence[i].ResolveQuery()
+				if err != nil {
+					return transport.ConcludeResponse{}, err
+				}
+				if q != nil {
+					axes, err := normalizeGroupByQuery(q.GroupBy, q.BaselineValue)
+					if err != nil {
+						return transport.ConcludeResponse{}, err
+					}
+					q.GroupBy = axes
+					domain.NormalizeVars(q.BaselineValue)
+				}
+			}
 			if req.CompareQuery != nil {
 				groupBy, err := normalizeGroupByQuery(req.CompareQuery.GroupBy, req.CompareQuery.BaselineValue)
 				if err != nil {
@@ -254,20 +362,47 @@ func registerTools(server *mcp.Server, client toolClient) {
 				query := *req.CompareQuery
 				query.GroupBy = groupBy
 				req.CompareQuery = &query
-				if query.IncludeArchived {
-					if err := transport.RequireCapability(ctx, client, transport.CapabilityLedgerLifecycle, "include_archived"); err != nil {
-						return transport.ConcludeResponse{}, err
-					}
-				}
 			}
-			if len(req.PinArtifacts) > 0 {
-				if err := transport.RequireCapability(ctx, client, transport.CapabilityArtifactProtection, "pin_artifacts"); err != nil {
+			if !checksWrites {
+				if err := transport.RequireConcludeCapabilities(ctx, client, req); err != nil {
 					return transport.ConcludeResponse{}, err
 				}
 			}
 			return transport.ConcludeWithEvidenceCheck(ctx, client, req, requireGroupByEcho)
 		})
-	addTool(server, "ledger_manage", "Rename, archive, unarchive, or delete an experiment, or a variant when variant_name is set. "+
+	addTool(server, readOnly, "ledger_list", "List lightweight ledger entries in stable order. A truncated result has more items beyond the limit.",
+		func(ctx context.Context, in ledgerListInput) (transport.LedgerListResponse, error) {
+			req := transport.LedgerListRequest{ExperimentName: in.ExperimentName, IncludeArchived: in.IncludeArchived, Limit: in.Limit}
+			if req.Limit < 0 {
+				return transport.LedgerListResponse{}, fmt.Errorf("%w: limit must be nonnegative", domain.ErrInvalidArgument)
+			}
+			var list func(context.Context, transport.LedgerListRequest) (transport.LedgerListResponse, error)
+			switch in.Kind {
+			case "experiments":
+				if req.ExperimentName != "" {
+					return transport.LedgerListResponse{}, fmt.Errorf("%w: omit experiment_name for experiments", domain.ErrInvalidArgument)
+				}
+				list = client.ListExperiments
+			case "variants":
+				if req.ExperimentName == "" {
+					return transport.LedgerListResponse{}, fmt.Errorf("%w: experiment_name is required for variants", domain.ErrInvalidArgument)
+				}
+				list = client.ListVariants
+			case "plans":
+				list = client.ListPlans
+			case "runs":
+				list = client.ListRunsPage
+			default:
+				return transport.LedgerListResponse{}, fmt.Errorf("%w: kind must be experiments, variants, plans or runs", domain.ErrInvalidArgument)
+			}
+			if req.IncludeArchived {
+				if err := transport.RequireCapability(ctx, client, transport.CapabilityLedgerLifecycle, "include_archived"); err != nil {
+					return transport.LedgerListResponse{}, err
+				}
+			}
+			return list(ctx, req)
+		})
+	addTool(server, destructive, "ledger_manage", "Rename, archive, unarchive, or delete an experiment, or a variant when variant_name is set. "+
 		"rename keeps the ID, evidence, and past records. archive hides a target and blocks new work. "+
 		"delete works only on targets without any reference.",
 		func(ctx context.Context, in ledgerInput) (transport.ManageLedgerResponse, error) {
@@ -281,35 +416,32 @@ func registerTools(server *mcp.Server, client toolClient) {
 			}
 			return client.ManageLedger(ctx, transport.ManageLedgerRequest(in))
 		})
-	addTool(server, "brief", "Return the research handover brief for an experiment or variant, including recorded judgments, "+
+	addTool(server, readOnly, "brief", "Return the research handover brief for an experiment or variant, including recorded judgments, "+
 		"frozen comparison evidence, code drift, file availability, judgment lineage (transitions and follow-up plans), "+
 		"linked plans (with follows_judgment_id and design verification), and open questions.",
 		func(ctx context.Context, in briefInput) (domain.BriefReport, error) {
-			return client.Brief(ctx, transport.BriefRequest(in))
+			in.Detail = cmp.Or(in.Detail, "summary")
+			if in.Detail != "summary" && in.Detail != "full" {
+				return domain.BriefReport{}, fmt.Errorf("%w: detail must be summary or full", domain.ErrInvalidArgument)
+			}
+			report, err := client.Brief(ctx, transport.BriefRequest(in))
+			if err == nil && in.JudgmentID != "" && (len(report.History) != 1 || report.History[0].Record.ID != in.JudgmentID || report.LatestJudgment != nil) {
+				return domain.BriefReport{}, fmt.Errorf("%w: Hub did not select judgment_id %q; upgrade the Hub", domain.ErrPrecondition, in.JudgmentID)
+			}
+			return report, err
 		})
-	addTool(server, "node_manage", "List, register, drain, undrain, or retire worker nodes. update sets max_gpu_runs, the most concurrent GPU runs on a node (0 removes the limit). Use teardown to retrieve artifacts and clean up an ephemeral worker node.",
+	addTool(server, destructive, "node_manage", "List, register, drain, undrain, or retire worker nodes. update sets max_gpu_runs, the most concurrent GPU runs on a node (0 removes the limit). Use teardown to retrieve artifacts and clean up an ephemeral worker node.",
 		func(ctx context.Context, in transport.ManageNodeRequest) (transport.ManageNodeResponse, error) {
 			switch in.Action {
 			case transport.NodeActionList, transport.NodeActionRegister, transport.NodeActionDrain,
 				transport.NodeActionUndrain, transport.NodeActionRetire, transport.NodeActionTeardown, transport.NodeActionUpdate:
-				resp, err := client.ManageNode(ctx, in)
-				if err == nil && in.Action == transport.NodeActionTeardown && resp.Teardown != nil && resp.Teardown.Deferred {
-					message := fmt.Sprintf("node %q teardown deferred", in.Name)
-					if stage := resp.Teardown.DeferredStage; stage != "" {
-						message += " at " + stage
-					}
-					if cause := resp.Teardown.Error; cause != "" {
-						message += ": " + cause
-					}
-					return transport.ManageNodeResponse{}, errors.New(message)
-				}
-				return resp, err
+				return client.ManageNode(ctx, in)
 			default:
 				return transport.ManageNodeResponse{}, fmt.Errorf("invalid node action %q", in.Action)
 			}
 		})
-	addTool(server, "node_sync", "Sync experiment environments, datasets, and base weights to worker nodes.", client.SyncNode)
-	addTool(server, "smoke_run", "Submit a scratch run for quick validation without creating a variant revision.",
+	addTool(server, destructive, "node_sync", "Sync experiment environments, datasets, and base weights to worker nodes.", client.SyncNode)
+	addTool(server, destructive, "smoke_run", "Submit a scratch run for quick validation without creating a variant revision.",
 		func(ctx context.Context, in smokeInput) (domain.Run, error) {
 			if in.Priority == 0 {
 				in.Priority = domain.DefaultSmokePriority
@@ -327,39 +459,64 @@ func registerTools(server *mcp.Server, client toolClient) {
 				RepoPath: in.RepoPath,
 			})
 		})
-	addTool(server, "plan_submit", "Submit or preview a plan with a step DAG and experiment matrix. Optional spec.research declares intent "+
+	addTool(server, destructive, "plan_submit", "Submit or preview a plan with a step DAG and experiment matrix. Optional spec.research declares intent "+
 		"for design verification: baseline, metrics, side_effect_metrics, and acceptance_criteria with a measurement condition "+
 		"(operating point). spec.arms declares named arms (name, code, vars, extra_args) instead of spec.variants (mutually exclusive). "+
 		"follows_judgment_id, addresses_questions, and alternative_hypotheses link the plan to earlier judgments.",
 		func(ctx context.Context, in planInput) (transport.SubmitPlanResponse, error) {
+			if in.Scratch && !checksWrites {
+				if err := transport.RequireCapability(ctx, client, transport.CapabilityScratchDAGPlans, "scratch"); err != nil {
+					return transport.SubmitPlanResponse{}, err
+				}
+			}
+			if err := transport.RequirePlanCapabilities(ctx, client, in.Spec); err != nil {
+				return transport.SubmitPlanResponse{}, err
+			}
 			return client.SubmitPlan(ctx, transport.SubmitPlanRequest(in))
 		})
-	addTool(server, "plan_control", "Pause, resume, cancel, retry, or mark a plan or run as lost as applicable.",
+	addTool(server, destructive, "plan_control", "Pause, resume, cancel, retry, or mark a plan or run as lost as applicable.",
 		func(ctx context.Context, in controlInput) (transport.ControlPlanResponse, error) {
 			switch in.Action {
 			case transport.ControlActionPause, transport.ControlActionResume, transport.ControlActionCancel, transport.ControlActionRetry, transport.ControlActionMarkLost:
+				if in.ForceRelease {
+					if err := transport.RequireCapability(ctx, client, transport.CapabilityLostForceRelease, "force_release"); err != nil {
+						return transport.ControlPlanResponse{}, err
+					}
+				}
 				return client.ControlPlan(ctx, transport.ControlPlanRequest(in))
 			default:
 				return transport.ControlPlanResponse{}, fmt.Errorf("invalid plan control action %q", in.Action)
 			}
 		})
-	addTool(server, "status", "Get a global, experiment, plan, or run status and health summary.", client.GetStatus)
-	addTool(server, "logs_tail", "Read the end of a run log, optionally filtering by regular expression.",
-		func(ctx context.Context, in logsInput) (transport.LogsTailResponse, error) {
-			return client.GetRunLogs(ctx, in.RunID, transport.LogsTailRequest{TailLines: in.TailLines, Grep: in.Grep})
+	addTool(server, readOnly, "status", "Get a global, experiment, plan, or run status and health summary.",
+		func(ctx context.Context, req transport.StatusRequest) (domain.StatusSummary, error) {
+			return domain.ResolveStatus(domain.StatusSelector(req), func(sel domain.StatusSelector) (domain.StatusSummary, error) {
+				return client.GetStatus(ctx, transport.StatusRequest(sel))
+			})
 		})
-	addTool(server, "wait_event", "Wait for events after a cursor. experiment_id accepts an experiment ID or name.",
+	addTool(server, readOnly, "logs_tail", "Read a run log, or list and tail non-evidence files under out/. Carriage-return progress frames are folded unless raw is true.",
+		func(ctx context.Context, in logsInput) (any, error) {
+			return in.read(ctx, client)
+		})
+	addTool(server, readOnly, "wait_event", "Wait for events after a cursor. experiment_id accepts an experiment ID or name.",
 		func(ctx context.Context, in waitInput) (transport.WaitEventResponse, error) {
 			if in.TimeoutSeconds == 0 {
 				in.TimeoutSeconds = 30
 			}
+			in.Payload = cmp.Or(in.Payload, "summary")
+			if in.Payload != "summary" && in.Payload != "full" {
+				return transport.WaitEventResponse{}, fmt.Errorf("%w: payload must be summary or full", domain.ErrInvalidArgument)
+			}
+			if in.Limit < 0 {
+				return transport.WaitEventResponse{}, fmt.Errorf("%w: limit must be nonnegative", domain.ErrInvalidArgument)
+			}
 			return client.WaitEvent(ctx, transport.WaitEventRequest(in))
 		})
-	addTool(server, "compare", "Compare variant metrics across seeds, with an optional baseline variant. Set group_by to matrix axes to "+
+	addTool(server, readOnly, "compare", "Compare variant metrics across seeds. Use plan_ids for independent ordered reports with their exact queries. Set group_by to matrix axes to "+
 		"compare groups (other axes are averaged) and baseline_value to pick the baseline group; the Hub must echo group_by. The interpretation field reports "+
 		"distinct cells apart from repeated observations, paired deltas with leave-one-out sensitivity, null or missing metrics, "+
 		"side effects with their operating-point conditions, and limitations to weigh before concluding.",
-		func(ctx context.Context, in compareInput) (domain.CompareReport, error) {
+		func(ctx context.Context, in compareInput) (any, error) {
 			groupBy, err := normalizeGroupByQuery(in.GroupBy, in.BaselineValue)
 			if err != nil {
 				return domain.CompareReport{}, err
@@ -369,11 +526,19 @@ func registerTools(server *mcp.Server, client toolClient) {
 					return domain.CompareReport{}, err
 				}
 			}
-			report, err := client.Compare(ctx, transport.CompareRequest{
+			req := transport.CompareRequest{
 				ExperimentName: in.ExperimentName, PlanID: in.PlanID, BaselineVariant: in.BaselineVariant,
 				StepName: in.StepName, AllRevisions: in.AllRevisions,
 				GroupBy: groupBy, BaselineValue: in.BaselineValue, IncludeArchived: in.IncludeArchived,
-			})
+			}
+			if in.PlanIDs != nil {
+				batch := transport.CompareBatchRequest{CompareRequest: req, PlanIDs: in.PlanIDs}
+				if err := batch.Validate(); err != nil {
+					return nil, err
+				}
+				return client.CompareBatch(ctx, batch)
+			}
+			report, err := client.Compare(ctx, req)
 			if err != nil {
 				return report, err
 			}
@@ -382,8 +547,8 @@ func registerTools(server *mcp.Server, client toolClient) {
 			}
 			return report, nil
 		})
-	addTool(server, "variant_diff", "Diff code and configuration between variant revisions or runs.", client.Diff)
-	addTool(server, "artifact_manage", "List, pin, unpin, or fetch artifacts, copy a remote artifact to the Hub (pull), or check out a run snapshot on the MCP server host.",
+	addTool(server, readOnly, "variant_diff", "Diff code and configuration between variant revisions or runs.", client.Diff)
+	addTool(server, destructive, "artifact_manage", "List, pin, unpin, or fetch artifacts, copy a remote artifact to the Hub (pull), or check out a run snapshot on the MCP server host.",
 		func(ctx context.Context, in artifactInput) (any, error) {
 			return manageArtifact(ctx, client, in)
 		})

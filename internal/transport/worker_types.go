@@ -69,8 +69,6 @@ type DispatchResponse struct {
 	EnvPreflight   map[string]any   `json:"env_preflight,omitempty"`
 }
 
-type DispatchReply = DispatchResponse
-
 type CancelRequest struct {
 	TimeoutSeconds int `json:"timeout_seconds"`
 }
@@ -120,6 +118,7 @@ type WorkerRunReport struct {
 	LogBytes       int64                `json:"log_bytes"`
 	LogIdleSeconds float64              `json:"log_idle_seconds"`
 	LastLogLine    string               `json:"last_log_line"`
+	OutputWarning  string               `json:"output_warning,omitempty"`
 	ResultFiles    []string             `json:"result_files"`
 	Artifacts      []DiscoveredArtifact `json:"artifacts"`
 }
@@ -127,6 +126,15 @@ type WorkerRunReport struct {
 type WorkerToolsInfo struct {
 	UVVersion    string `json:"uv_version,omitempty"`
 	RsyncVersion string `json:"rsync_version,omitempty"`
+}
+
+type WorkerHealthResponse struct {
+	Status  string `json:"status"`
+	Version string `json:"version,omitempty"`
+}
+
+type WorkerHealthReader interface {
+	Health(context.Context) (WorkerHealthResponse, error)
 }
 
 type WorkerProbe struct {
@@ -195,6 +203,31 @@ type LogsTailResponse struct {
 	RunStatus   domain.RunStatus `json:"run_status,omitempty"`
 }
 
+type RunOutputsListResponse struct {
+	RunID       string   `json:"run_id"`
+	Source      string   `json:"source"`
+	NonEvidence bool     `json:"non_evidence"`
+	Files       []string `json:"files"`
+	Truncated   bool     `json:"truncated"`
+	Warnings    []string `json:"warnings,omitempty"`
+}
+
+type RunOutputTailRequest struct {
+	Path      string `json:"path"`
+	TailLines int    `json:"tail,omitempty"`
+	MaxBytes  int    `json:"max_bytes,omitempty"`
+}
+
+type RunOutputTailResponse struct {
+	RunID       string `json:"run_id"`
+	Source      string `json:"source"`
+	NonEvidence bool   `json:"non_evidence"`
+	Path        string `json:"path"`
+	Content     string `json:"content"`
+	Truncated   bool   `json:"truncated"`
+	FileSize    int64  `json:"file_size"`
+}
+
 type DeleteRunOutputsRequest struct {
 	KeepPaths []string `json:"keep_paths,omitempty"`
 }
@@ -207,6 +240,17 @@ type DeleteRunOutputsResponse struct {
 }
 
 type WorkerHandler interface {
+	workerCoreHandler
+	RunOutputReader
+}
+
+type RunOutputReader interface {
+	ListRunOutputs(ctx context.Context, runID string) (RunOutputsListResponse, error)
+	TailRunOutput(ctx context.Context, runID string, req RunOutputTailRequest) (RunOutputTailResponse, error)
+}
+
+// A handler predating live inspection can still serve the original routes.
+type workerCoreHandler interface {
 	Probe(ctx context.Context) (WorkerProbe, error)
 	Dispatch(ctx context.Context, req DispatchRequest) (DispatchResponse, error)
 	Cancel(ctx context.Context, runID string, req CancelRequest) (CancelResponse, error)

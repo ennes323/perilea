@@ -15,29 +15,51 @@ func (h *Hub) upgradePersistentNode(ctx context.Context, req transport.ManageNod
 	if req.Name == "" {
 		return transport.ManageNodeResponse{}, fmt.Errorf("%w: node name is required", domain.ErrInvalidArgument)
 	}
+	h.reconcileMu.Lock()
 	node, err := h.store.GetNodeByName(ctx, req.Name)
+	if err == nil && node.Mode != domain.NodeModePersistent {
+		err = fmt.Errorf("%w: node %s has mode %s; only persistent remote nodes can be upgraded via Hub", domain.ErrInvalidArgument, node.Name, node.Mode)
+	}
+	if err == nil && h.upgrading[node.ID] {
+		err = fmt.Errorf("%w: upgrade in progress for node %s", domain.ErrConflict, node.Name)
+	}
+	if err == nil {
+		h.upgrading[node.ID] = true
+	}
+	oldConn := h.registry.current(node.ID)
+	h.reconcileMu.Unlock()
 	if err != nil {
 		return transport.ManageNodeResponse{}, err
 	}
-	if node.Mode != domain.NodeModePersistent {
-		return transport.ManageNodeResponse{}, fmt.Errorf("%w: node %s has mode %s; only persistent remote nodes can be upgraded via Hub",
-			domain.ErrInvalidArgument, node.Name, node.Mode)
-	}
-
+	defer func() {
+		h.reconcileMu.Lock()
+		delete(h.upgrading, node.ID)
+		h.reconcileMu.Unlock()
+	}()
 	prevVersion := h.registry.cachedVersion(node.ID)
 	prevInstanceID := node.InstanceID
 
-	upgradeCtx, cancel := context.WithTimeout(ctx, h.cfg.PreflightTimeout)
+	operationCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(h.daemonCtx, cancel)
 	defer stop()
 
-	if err := h.cfg.PersistentUpgrade(upgradeCtx, node); err != nil {
+	// Allow the transport its full upload and restart windows. Readiness
+	// begins after restart, with both phases bounded by caller and shutdown.
+	transferCtx, cancelTransfer := context.WithTimeout(operationCtx, max(2*time.Minute+30*time.Second, h.cfg.PreflightTimeout))
+	err = h.cfg.PersistentUpgrade(transferCtx, node)
+	if err == nil {
+		err = transferCtx.Err()
+	}
+	cancelTransfer()
+	if err != nil {
 		return transport.ManageNodeResponse{}, preflightError("upgrade", err)
 	}
+	upgradeCtx, cancelProbe := context.WithTimeout(operationCtx, h.cfg.PreflightTimeout)
+	defer cancelProbe()
 
-	// Drop cached connection so we dial the restarted Worker cleanly.
-	oldConn := h.registry.current(node.ID)
+	// evict compares the captured pre-restart pointer under registry.mu.
+	// A successful reconnect during the remote call owns a different client.
 	if oldConn != nil {
 		h.dropWorker(node, oldConn)
 	}
@@ -58,12 +80,13 @@ func (h *Hub) upgradePersistentNode(ctx context.Context, req transport.ManageNod
 	defer ticker.Stop()
 	var lastErr error
 	for {
+		seq := h.probeSeq.Add(1)
 		probe, err := worker.Probe(upgradeCtx)
 		if err == nil && upgradeCtx.Err() == nil {
 			if prevInstanceID != "" && (probe.NodeInstanceID == "" || probe.NodeInstanceID == prevInstanceID) {
 				lastErr = fmt.Errorf("worker has not reported a new instance after %s", prevInstanceID)
 			} else {
-				result, preflight, err = h.workerPreflight(node, worker, probe)
+				result, preflight, err = h.workerPreflight(node, worker, probe, seq)
 				if err != nil {
 					worker = nil
 					return transport.ManageNodeResponse{}, err
@@ -95,17 +118,16 @@ func (h *Hub) upgradePersistentNode(ctx context.Context, req transport.ManageNod
 	h.resetProbe(node.ID)
 	defer h.kick(node.ID)
 
-	prev, installed := h.registry.installUpgrade(node.ID, result.worker)
-	if installed {
+	if h.registry.installUpgrade(node.ID, result.worker) {
 		worker = nil
 	}
-	if prev != nil && prev != result.worker {
-		_ = closeWorker(prev.WorkerRPC)
-	}
 
-	updated, err := h.reconcileInlineProbeLocked(finalCtx, result)
-	if err != nil {
-		return transport.ManageNodeResponse{}, err
+	updated := current
+	if h.admitNodeProbeLocked(current, result, false) {
+		updated, err = h.reconcileInlineProbeLocked(finalCtx, result)
+		if err != nil {
+			return transport.ManageNodeResponse{}, err
+		}
 	}
 	// Checked after the commit, so the ledger keeps the restarted Worker's instance.
 	if preflight.WorkerVersion != h.cfg.Version {

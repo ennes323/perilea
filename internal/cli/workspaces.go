@@ -20,7 +20,7 @@ func (c *hubCLI) workspace() *cobra.Command {
 		RunE: c.action(func(ctx context.Context, client *transport.HubClient, args []string) (any, error) {
 			req := open
 			var err error
-			if req.ExperimentName, req.VariantName, err = splitWorkspaceTarget(args[0]); err != nil {
+			if req.ExperimentName, req.VariantName, err = splitVariant(args[0]); err != nil {
 				return nil, err
 			}
 			if req.Revision < 0 {
@@ -58,7 +58,7 @@ func (c *hubCLI) workspace() *cobra.Command {
 		RunE: c.action(func(ctx context.Context, client *transport.HubClient, args []string) (any, error) {
 			req := closeReq
 			var err error
-			if req.ExperimentName, req.VariantName, err = splitWorkspaceTarget(args[0]); err != nil {
+			if req.ExperimentName, req.VariantName, err = splitVariant(args[0]); err != nil {
 				return nil, err
 			}
 			return client.CloseWorkspace(ctx, req)
@@ -71,12 +71,4 @@ func (c *hubCLI) workspace() *cobra.Command {
 	workspace := &cobra.Command{Use: "workspace", Short: "Manage variant worktrees"}
 	workspace.AddCommand(openCmd, list, closeCmd)
 	return workspace
-}
-
-func splitWorkspaceTarget(target string) (string, string, error) {
-	exp, variant, err := splitVariant(target)
-	if err != nil {
-		return "", "", fmt.Errorf("%w: %v", domain.ErrInvalidArgument, err)
-	}
-	return exp, variant, nil
 }

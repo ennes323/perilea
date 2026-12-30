@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -112,6 +113,125 @@ func ensureInfoAttributes(barePath string) error {
 
 func (s *Store) BarePath() string {
 	return s.barePath
+}
+
+// WorktreeSourceCommit returns the sole parent of a known worktree snapshot.
+// Unborn repositories and unverifiable histories have no proven source.
+func (s *Store) WorktreeSourceCommit(ctx context.Context, snapshot string) string {
+	out, err := runGit(s.command(ctx, "rev-list", "--parents", "-n", "1", snapshot, "--"), nil)
+	fields := strings.Fields(string(out))
+	if err != nil || len(fields) != 2 || fields[0] != snapshot {
+		return ""
+	}
+	return fields[1]
+}
+
+// CheckVariantRef detects an occupied revision before the ledger write.
+// The eventual pin still performs a create-only update to close the race.
+func (s *Store) CheckVariantRef(ctx context.Context, ref, commit string) error {
+	if err := validateGitRef(ref); err != nil {
+		return err
+	}
+	out, err := runGit(s.command(ctx, "rev-parse", "--verify", "--quiet", "--end-of-options", ref), nil)
+	if exitCode(err, 1) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if existing := gitLine(out); existing != commit {
+		return fmt.Errorf("%w: %s already pins %s", domain.ErrConflict, ref, existing)
+	}
+	return nil
+}
+
+// VariantRefRepairError reports per-ref repair problems (conflicts, missing
+// snapshot objects, or individual ref pin failures) while distinguishing them
+// from fatal repository or context errors.
+type VariantRefRepairError struct {
+	Err error
+}
+
+func (e *VariantRefRepairError) Error() string { return e.Err.Error() }
+func (e *VariantRefRepairError) Unwrap() error { return e.Err }
+
+// RepairVariantRefs checks all committed revisions in one ref listing. Missing
+// pins use the same create-only update as publication, even after a race.
+func (s *Store) RepairVariantRefs(ctx context.Context, revisions []domain.VariantRevision) error {
+	if len(revisions) == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	out, err := runGit(s.command(ctx, "for-each-ref", "--format=%(refname) %(objectname)", "refs/perilea/"), nil)
+	if err != nil {
+		return err
+	}
+	refs := make(map[string]string)
+	for line := range strings.Lines(string(out)) {
+		ref, commit, _ := strings.Cut(strings.TrimSpace(line), " ")
+		refs[ref] = commit
+	}
+	// Ref enumeration alone cannot distinguish a dangling ref from a
+	// healthy one. Check commit objects in one process, even for large ledgers.
+	var input strings.Builder
+	latest := make(map[string]int)
+	for _, rev := range revisions {
+		latest[rev.VariantID] = max(latest[rev.VariantID], rev.Revision)
+		input.WriteString(rev.SnapshotCommit + "\n")
+	}
+	objects, err := runGit(s.command(ctx, "cat-file", "--batch-check=%(objectname) %(objecttype)"), strings.NewReader(input.String()))
+	if err != nil {
+		return err
+	}
+	commits := make(map[string]bool)
+	for line := range strings.Lines(string(objects)) {
+		if hash, ok := strings.CutSuffix(line, " commit\n"); ok {
+			commits[hash] = true
+		}
+	}
+	var problems []error
+	for _, rev := range revisions {
+		switch {
+		case rev.GitRef != domain.VariantGitRef(rev.VariantID, rev.Revision):
+			problems = append(problems, fmt.Errorf("%w: unexpected variant ref %q", domain.ErrConflict, rev.GitRef))
+		case !commits[rev.SnapshotCommit]:
+			problems = append(problems, fmt.Errorf("%w: %s missing snapshot commit %s", domain.ErrNotFound, rev.GitRef, rev.SnapshotCommit))
+		case refs[rev.GitRef] != "" && refs[rev.GitRef] != rev.SnapshotCommit:
+			problems = append(problems, fmt.Errorf("%w: %s already pins %s, expected %s", domain.ErrConflict, rev.GitRef, refs[rev.GitRef], rev.SnapshotCommit))
+		case refs[rev.GitRef] == "":
+			if err := s.pin(ctx, rev.GitRef, rev.SnapshotCommit); err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				problems = append(problems, fmt.Errorf("repair variant ref %s: %w", rev.GitRef, err))
+			}
+		}
+	}
+	for id, n := range latest {
+		if next := domain.VariantGitRef(id, n+1); refs[next] != "" {
+			problems = append(problems, fmt.Errorf("%w: %s already pins %s without a ledger revision", domain.ErrConflict, next, refs[next]))
+		}
+	}
+	if len(problems) > 0 {
+		return &VariantRefRepairError{Err: errors.Join(problems...)}
+	}
+	// Called at startup or under the publication barrier. Only discard
+	// temporary pins whose objects are now held by permanent revisions.
+	var staged []string
+	for ref, commit := range refs {
+		if strings.HasPrefix(ref, "refs/perilea/staging/") && commits[commit] {
+			staged = append(staged, ref)
+		}
+	}
+	if err := s.DeleteRefs(ctx, staged); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		slog.Warn("cleanup temporary staging refs failed during variant repair", "count", len(staged), "error", err)
+	}
+	return nil
 }
 
 // BackupBundle writes a self-contained Git bundle of all refs in the bare code store.
@@ -429,16 +549,15 @@ func (s *Store) pin(ctx context.Context, ref, commit string) error {
 // SnapshotRef preserves the original commit, including its message and history.
 // With repoPath, the ref resolves in that worktree first and in the code store
 // second, and SourceWorktree names the worktree only when the ref resolved there.
-// The message argument is reserved for operations that create a new commit.
-func (s *Store) SnapshotRef(ctx context.Context, repoPath, sourceRef, targetGitRef, commitMsg string) (domain.SnapshotResult, error) {
-	return s.SnapshotRefInRepo(ctx, "", repoPath, sourceRef, targetGitRef, commitMsg)
+func (s *Store) SnapshotRef(ctx context.Context, repoPath, sourceRef, targetGitRef string) (domain.SnapshotResult, error) {
+	return s.SnapshotRefInRepo(ctx, "", repoPath, sourceRef, targetGitRef)
 }
 
 // SnapshotRefInRepo is SnapshotRef that also requires a non-empty
 // expectedCommonDir to be the common Git directory of repoPath once the
 // snapshot holds that worktree, so a path that changed repository after the
 // caller verified it is rejected.
-func (s *Store) SnapshotRefInRepo(ctx context.Context, expectedCommonDir, repoPath, sourceRef, targetGitRef, _ string) (domain.SnapshotResult, error) {
+func (s *Store) SnapshotRefInRepo(ctx context.Context, expectedCommonDir, repoPath, sourceRef, targetGitRef string) (domain.SnapshotResult, error) {
 	var result domain.SnapshotResult
 	if err := validateGitRef(targetGitRef); err != nil {
 		return result, err

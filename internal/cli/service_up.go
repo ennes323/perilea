@@ -67,6 +67,9 @@ func upCommand(hubHome *string) *cobra.Command {
 				WaitTimeout: waitTimeout,
 			})
 			if err != nil {
+				if restart {
+					return fmt.Errorf("restart failed (previous daemons may have stopped): %w", err)
+				}
 				return err
 			}
 			if asJSON, _ := cmd.Flags().GetBool("json"); asJSON {
@@ -143,10 +146,10 @@ type upOptions struct {
 
 func runUp(ctx context.Context, opts upOptions) (UpResult, error) {
 	if opts.HubHome == "" {
-		return UpResult{}, fmt.Errorf("Hub home is required")
+		return UpResult{}, invalidArg("Hub home is required")
 	}
 	if opts.WorkRoot == "" {
-		return UpResult{}, fmt.Errorf("Worker root is required")
+		return UpResult{}, invalidArg("Worker root is required")
 	}
 	hubHome, err := filepath.Abs(opts.HubHome)
 	if err != nil {
@@ -157,7 +160,7 @@ func runUp(ctx context.Context, opts upOptions) (UpResult, error) {
 		return UpResult{}, err
 	}
 	for _, socket := range []string{filepath.Join(hubHome, "hub.sock"), transport.WorkerSocketPath(workRoot)} {
-		if err := transport.ValidateUnixSocketPath(socket); err != nil {
+		if err := validateServiceSocket(socket); err != nil {
 			return UpResult{}, err
 		}
 	}
@@ -206,11 +209,12 @@ func runUp(ctx context.Context, opts upOptions) (UpResult, error) {
 		return UpResult{}, fmt.Errorf("list nodes: %w", err)
 	}
 	var existing *domain.Node
+	selectedRoot := canonicalPath("", workRoot)
 	for i := range nodes {
 		n := &nodes[i]
 		if n.Mode == domain.NodeModeLocal && n.Status != domain.NodeStatusRetired {
-			nRoot, _ := filepath.Abs(n.WorkRoot)
-			if nRoot == workRoot {
+			nRoot, err := filepath.Abs(n.WorkRoot)
+			if err == nil && n.WorkRoot != "" && canonicalPath("", nRoot) == selectedRoot {
 				existing = n
 				break
 			}
@@ -246,10 +250,10 @@ func runUp(ctx context.Context, opts upOptions) (UpResult, error) {
 
 func runDown(ctx context.Context, hubHome, workRoot string) (DownResult, error) {
 	if hubHome == "" {
-		return DownResult{}, fmt.Errorf("Hub home is required")
+		return DownResult{}, invalidArg("Hub home is required")
 	}
 	if workRoot == "" {
-		return DownResult{}, fmt.Errorf("Worker root is required")
+		return DownResult{}, invalidArg("Worker root is required")
 	}
 	absHub, err := filepath.Abs(hubHome)
 	if err != nil {
@@ -283,7 +287,10 @@ func runDown(ctx context.Context, hubHome, workRoot string) (DownResult, error) 
 			case "inactive", "failed", "unknown":
 			// Look for a detached listener below.
 			default:
-				if err != nil || state != "active" {
+				if err != nil {
+					return res, fmt.Errorf("cannot verify systemctl --user is-active %s (state %q): %w", svc.unit, state, err)
+				}
+				if state != "active" {
 					return res, fmt.Errorf("cannot verify systemctl --user is-active %s: %s", svc.unit, state)
 				}
 				managed = true
@@ -299,8 +306,8 @@ func runDown(ctx context.Context, hubHome, workRoot string) (DownResult, error) 
 				if err := requireProcessMode(ctx, systemctl, svc.unit); err != nil {
 					return res, err
 				}
-				if out, err := runInstallCmd(ctx, systemctl, "--user", "stop", svc.unit); err != nil {
-					return res, fmt.Errorf("stop %s: %s", svc.unit, out)
+				if _, err := runInstallCmd(ctx, systemctl, "--user", "stop", svc.unit); err != nil {
+					return res, fmt.Errorf("stop %s: %w", svc.unit, err)
 				}
 				res.Mode = "systemd"
 				*svc.stopped = true
@@ -481,7 +488,9 @@ func parseService(args []string, kind string) (*cobra.Command, string) {
 			seenDir = true
 		}
 	}
-	cmd, flags, err := NewRootCmd("").Find(args[1:])
+	root := NewRootCmd("")
+	root.SetOut(io.Discard) // Inspecting an existing daemon must not emit flag deprecation warnings.
+	cmd, flags, err := root.Find(args[1:])
 	if err != nil || cmd.CommandPath() != "perilea "+kind+" start" || cmd.ParseFlags(flags) != nil || cmd.Flags().NArg() != 0 {
 		return nil, ""
 	}
@@ -507,17 +516,17 @@ func canUseSystemdUser(ctx context.Context) (string, error) {
 		return "", nil
 	}
 	ctl, err := exec.LookPath("systemctl")
-	if err != nil {
-		return "", ctx.Err()
+	if err == nil {
+		_, err = runInstallCmd(ctx, ctl, "--user", "show-environment")
 	}
-	if _, err = runInstallCmd(ctx, ctl, "--user", "show-environment"); err == nil {
+	if err == nil {
 		if err = requireLinger(ctx); err == nil {
 			return ctl, nil
 		}
 	}
 	dir, e := userUnitDir()
 	if e != nil {
-		return "", ctx.Err()
+		return "", fmt.Errorf("cannot check for installed systemd user units: %w", e)
 	}
 	for _, path := range []string{filepath.Join(dir, workerUnitName), filepath.Join(dir, hubUnitName)} {
 		if _, e := os.Lstat(path); !errors.Is(e, os.ErrNotExist) {
@@ -529,10 +538,69 @@ func canUseSystemdUser(ctx context.Context) (string, error) {
 
 func requireProcessMode(ctx context.Context, ctl, unit string) error {
 	mode, err := runInstallCmd(ctx, ctl, "--user", "show", "--property=KillMode", "--value", unit)
-	if err != nil || mode != "process" {
+	if err != nil {
+		return fmt.Errorf("refusing %s: cannot verify effective KillMode=process: %w", unit, err)
+	}
+	if mode != "process" {
 		return fmt.Errorf("refusing %s: expected effective KillMode=process, got %q (check systemctl --user show and drop-ins)", unit, mode)
 	}
 	return nil
+}
+
+type systemdService struct {
+	unit, kind, dir string
+}
+
+var errUnitMissing = errors.New("systemd unit missing")
+
+// A daemon-reload (including one triggered by installing the other service)
+// invalidates every previously observed fragment and effective command.
+func (svc systemdService) verify(ctx context.Context, ctl, dir, binary string, opts upOptions) error {
+	path := filepath.Join(dir, svc.unit)
+	fragment, err := runInstallCmd(ctx, ctl, "--user", "show", svc.unit, "--property=FragmentPath", "--value")
+	if err != nil {
+		return fmt.Errorf("inspect %s: %w", svc.unit, err)
+	}
+	_, err = os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) && fragment == "" {
+		return errUnitMissing
+	}
+	if err != nil || fragment != path {
+		return fmt.Errorf("expected %s loaded from %s, got %q", svc.unit, path, fragment)
+	}
+	out, err := runInstallCmd(ctx, ctl, "--user", "show", svc.unit, "--property=ExecStart", "--value")
+	if err != nil {
+		return fmt.Errorf("inspect %s ExecStart: %w", svc.unit, err)
+	}
+	args := unitCommand(ctx, ctl, svc.unit, svc.kind, out)
+	cmd, configured := parseService(args, svc.kind)
+	wrongPath := strings.HasPrefix(out, "{") && !strings.HasPrefix(out, "{ path="+binary+" ;")
+	if cmd == nil || wrongPath || args[0] != binary || !filepath.IsAbs(configured) ||
+		canonicalPath("", configured) != canonicalPath("", svc.dir) {
+		return fmt.Errorf("cannot verify %s ExecStart for binary %s and directory %s", svc.unit, binary, svc.dir)
+	}
+	if svc.kind == "hub" {
+		if fg, err := cmd.Flags().GetBool("foreground"); err == nil && !fg {
+			return fmt.Errorf("%s ExecStart sets --foreground=false, which hub start rejects; remove the flag before restarting", svc.unit)
+		}
+	}
+	if svc.kind == "hub" && opts.DistExplicit {
+		dist := ""
+		if cmd.Flags().Changed("dist-dir") {
+			dist, _ = cmd.Flags().GetString("dist-dir")
+		}
+		want := opts.DistDir
+		if want != "" {
+			want, err = filepath.Abs(want)
+			if err != nil {
+				return err
+			}
+		}
+		if dist != want && (dist == "" || want == "" || !filepath.IsAbs(dist) || canonicalPath("", dist) != canonicalPath("", want)) {
+			return fmt.Errorf("installed --dist-dir %q conflicts with requested %q", dist, want)
+		}
+	}
+	return requireProcessMode(ctx, ctl, svc.unit)
 }
 
 func ensureSystemdServices(ctx context.Context, ctl string, opts upOptions, res *UpResult) error {
@@ -544,94 +612,73 @@ func ensureSystemdServices(ctx context.Context, ctl string, opts upOptions, res 
 	if err != nil {
 		return err
 	}
-	type service struct {
-		unit, kind, dir string
-		missing         bool
-	}
-	services := []service{{workerUnitName, "worker", res.WorkRoot, false}, {hubUnitName, "hub", res.HubHome, false}}
-	// Validate both units before changing either.
-	for i, svc := range services {
-		path := filepath.Join(dir, svc.unit)
-		fragment, err := runInstallCmd(ctx, ctl, "--user", "show", svc.unit, "--property=FragmentPath", "--value")
-		if err != nil {
-			return fmt.Errorf("inspect %s: %w", svc.unit, err)
-		}
-		_, err = os.Lstat(path)
-		if errors.Is(err, os.ErrNotExist) && fragment == "" {
-			services[i].missing = true
-			continue
-		}
-		if err != nil || fragment != path {
-			return fmt.Errorf("expected %s loaded from %s, got %q", svc.unit, path, fragment)
-		}
-		out, err := runInstallCmd(ctx, ctl, "--user", "show", svc.unit, "--property=ExecStart", "--value")
-		if err != nil {
-			return fmt.Errorf("inspect %s ExecStart: %w", svc.unit, err)
-		}
-		args := unitCommand(ctx, ctl, svc.unit, svc.kind, out)
-		cmd, configured := parseService(args, svc.kind)
-		wrongPath := strings.HasPrefix(out, "{") && !strings.HasPrefix(out, "{ path="+binary+" ;")
-		if cmd == nil || wrongPath || args[0] != binary || !filepath.IsAbs(configured) ||
-			canonicalPath("", configured) != canonicalPath("", svc.dir) {
-			return fmt.Errorf("cannot verify %s ExecStart for binary %s and directory %s", svc.unit, binary, svc.dir)
-		}
-		if svc.kind == "hub" && opts.DistExplicit {
-			dist := ""
-			if cmd.Flags().Changed("dist-dir") {
-				dist, _ = cmd.Flags().GetString("dist-dir")
-			}
-			want := opts.DistDir
-			if want != "" {
-				want, err = filepath.Abs(want)
-				if err != nil {
-					return err
-				}
-			}
-			if dist != want {
-				return fmt.Errorf("installed --dist-dir %q conflicts with requested %q", dist, want)
-			}
-		}
-		if err := requireProcessMode(ctx, ctl, svc.unit); err != nil {
+	services := []systemdService{{workerUnitName, "worker", res.WorkRoot}, {hubUnitName, "hub", res.HubHome}}
+	var missing []systemdService
+	for _, svc := range services {
+		err := svc.verify(ctx, ctl, dir, binary, opts)
+		if errors.Is(err, errUnitMissing) {
+			missing = append(missing, svc)
+		} else if err != nil {
 			return err
 		}
 	}
-	for _, svc := range services {
-		if svc.missing {
-			if svc.kind == "worker" {
-				r, err := installWorker(ctx, res.WorkRoot, os.Getenv("PATH"))
-				if err != nil {
-					return err
-				}
-				res.Warnings = append(res.Warnings, r.Warnings...)
-			} else {
-				r, err := installHub(ctx, HubInstallOptions{Home: res.HubHome, DistDir: opts.DistDir}, os.Getenv("PATH"))
-				if err != nil {
-					return err
-				}
-				res.Warnings = append(res.Warnings, r.Warnings...)
-			}
-			if err := requireProcessMode(ctx, ctl, svc.unit); err != nil {
+	for _, svc := range missing {
+		if svc.kind == "worker" {
+			r, err := installWorkerUnit(ctx, res.WorkRoot, os.Getenv("PATH"), false)
+			if err != nil {
 				return err
 			}
-		} else if unitState(ctx, ctl, svc.unit, "is-enabled") != "enabled" || unitState(ctx, ctl, svc.unit, "is-active") != "active" {
-			if out, err := runInstallCmd(ctx, ctl, "--user", "enable", "--now", svc.unit); err != nil {
-				return fmt.Errorf("enable %s: %s", svc.unit, out)
+			res.Warnings = append(res.Warnings, r.Warnings...)
+		} else {
+			r, err := installHubUnit(ctx, HubInstallOptions{Home: res.HubHome, DistDir: opts.DistDir}, os.Getenv("PATH"), false)
+			if err != nil {
+				return err
 			}
+			res.Warnings = append(res.Warnings, r.Warnings...)
+		}
+	}
+	// enable --now can reload unit files. Refresh and check the whole pair
+	// before enabling either, even when both fragments already existed.
+	var enable []systemdService
+	for _, svc := range services {
+		if unitState(ctx, ctl, svc.unit, "is-enabled") != "enabled" || unitState(ctx, ctl, svc.unit, "is-active") != "active" {
+			enable = append(enable, svc)
+		}
+	}
+	if len(missing) > 0 || len(enable) > 0 {
+		if _, err := runInstallCmd(ctx, ctl, "--user", "daemon-reload"); err != nil {
+			return fmt.Errorf("systemctl --user daemon-reload: %w", err)
+		}
+		for _, svc := range services {
+			if err := svc.verify(ctx, ctl, dir, binary, opts); err != nil {
+				return fmt.Errorf("after reload %s: %w", svc.unit, err)
+			}
+		}
+	}
+	for _, svc := range enable {
+		if _, err := runInstallCmd(ctx, ctl, "--user", "enable", "--now", svc.unit); err != nil {
+			return fmt.Errorf("enable %s: %w", svc.unit, err)
+		}
+		if unitState(ctx, ctl, svc.unit, "is-enabled") != "enabled" {
+			return fmt.Errorf("%s is not enabled after startup", svc.unit)
 		}
 	}
 	if opts.Restart {
 		for _, svc := range services {
-			if err := requireProcessMode(ctx, ctl, svc.unit); err != nil {
-				return err
+			if err := svc.verify(ctx, ctl, dir, binary, opts); err != nil {
+				return fmt.Errorf("before restart %s: %w", svc.unit, err)
 			}
-			if out, err := runInstallCmd(ctx, ctl, "--user", "restart", svc.unit); err != nil {
-				return fmt.Errorf("restart %s: %s", svc.unit, out)
+			if _, err := runInstallCmd(ctx, ctl, "--user", "restart", svc.unit); err != nil {
+				return fmt.Errorf("restart %s: %w", svc.unit, err)
 			}
 		}
 	}
 	for _, svc := range services {
 		state, err := runInstallCmd(ctx, ctl, "--user", "is-active", svc.unit)
-		if err != nil || state != "active" {
+		if err != nil {
+			return fmt.Errorf("%s is not active after startup (state %q): %w", svc.unit, state, err)
+		}
+		if state != "active" {
 			return fmt.Errorf("%s is not active after startup: %q", svc.unit, state)
 		}
 	}
@@ -732,12 +779,13 @@ func (c *detachedChildren) ensureDetachedServices(ctx context.Context, binary, h
 	if err != nil {
 		return 0, 0, err
 	}
-	if workerPID == 0 || !workerSocketHealthy(ctx, workRoot) {
-		if workerPID != 0 {
-			if _, err := stopDetachedWorker(ctx, workRoot); err != nil {
-				return 0, 0, err
-			}
+	if workerPID != 0 && !workerSocketHealthy(ctx, workRoot) {
+		if err := ctx.Err(); err != nil {
+			return 0, 0, err
 		}
+		return 0, 0, fmt.Errorf("%w: worker pid %d did not respond to health check; left running, use perilea up --restart to replace it", domain.ErrPrecondition, workerPID)
+	}
+	if workerPID == 0 {
 		var err error
 		c.worker, err = startDetachedProcess(binary, []string{"worker", "start", "--root", workRoot}, filepath.Join(workRoot, "worker.log"))
 		if err != nil {
@@ -753,12 +801,13 @@ func (c *detachedChildren) ensureDetachedServices(ctx context.Context, binary, h
 	if err != nil {
 		return 0, 0, err
 	}
-	if hubPID == 0 || !hubSocketHealthy(ctx, hubHome) {
-		if hubPID != 0 {
-			if _, err := stopDetachedHub(ctx, hubHome); err != nil {
-				return 0, 0, err
-			}
+	if hubPID != 0 && !hubSocketHealthy(ctx, hubHome) {
+		if err := ctx.Err(); err != nil {
+			return 0, 0, err
 		}
+		return 0, 0, fmt.Errorf("%w: hub pid %d did not respond to health check; left running, use perilea up --restart to replace it", domain.ErrPrecondition, hubPID)
+	}
+	if hubPID == 0 {
 		args := []string{"hub", "start", "--home", hubHome}
 		if distDir != "" {
 			args = append(args, "--dist-dir", distDir)
@@ -804,12 +853,7 @@ func filteredDaemonEnv(env []string) []string {
 	out := make([]string, 0, len(env))
 	for _, kv := range env {
 		key, _, _ := strings.Cut(kv, "=")
-		if key == "CLAUDECODE" ||
-			strings.HasPrefix(key, "T3CODE_") ||
-			strings.HasPrefix(key, "CLAUDE_CODE_") ||
-			strings.HasPrefix(key, "CODEX_") ||
-			strings.HasPrefix(key, "ANTIGRAVITY_") ||
-			strings.HasPrefix(key, "NOEMA_") {
+		if domain.IsAgentEnvVar(key) {
 			continue
 		}
 		out = append(out, kv)
@@ -820,12 +864,16 @@ func filteredDaemonEnv(env []string) []string {
 func waitWorkerReady(ctx context.Context, workRoot string, timeout time.Duration, c *detachedChildren) error {
 	deadline := time.Now().Add(timeout)
 	client := transport.NewWorkerClient(transport.WorkerSocketPath(workRoot))
+	defer client.Close()
 	for {
 		if err := c.check(); err != nil {
 			return err
 		}
 		probeCtx, cancel := context.WithTimeout(ctx, time.Second)
-		_, err := client.Probe(probeCtx)
+		health, err := client.Health(probeCtx)
+		if err == nil && health.Status != "ok" {
+			err = fmt.Errorf("unexpected Worker status %q", health.Status)
+		}
 		cancel()
 		if err == nil {
 			return nil
@@ -871,15 +919,17 @@ func waitHubHealth(ctx context.Context, client healthReader, timeout time.Durati
 func workerSocketHealthy(ctx context.Context, workRoot string) bool {
 	callCtx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	_, err := transport.NewWorkerClient(transport.WorkerSocketPath(workRoot)).Probe(callCtx)
-	return err == nil
+	client := transport.NewWorkerClient(transport.WorkerSocketPath(workRoot))
+	defer client.Close()
+	health, err := client.Health(callCtx)
+	return err == nil && health.Status == "ok"
 }
 
 func hubSocketHealthy(ctx context.Context, hubHome string) bool {
 	callCtx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	_, err := transport.NewHubClient(filepath.Join(hubHome, "hub.sock")).Health(callCtx)
-	return err == nil
+	health, err := transport.NewHubClient(filepath.Join(hubHome, "hub.sock")).Health(callCtx)
+	return err == nil && health.Status == "ok"
 }
 
 func readPIDFile(path string) int {
@@ -898,7 +948,22 @@ func pidAlive(pid int) bool {
 	if pid <= 1 {
 		return false
 	}
-	return syscall.Kill(pid, 0) == nil
+	if syscall.Kill(pid, 0) != nil {
+		return false
+	}
+	// A zombie still accepts signal zero until its parent reaps it.
+	// If process inspection fails, keep waiting rather than assuming exit.
+	if runtime.GOOS == "linux" {
+		raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		if err != nil {
+			return true
+		}
+		// The parenthesized command may itself contain spaces and ')'.
+		end := strings.LastIndexByte(string(raw), ')')
+		return end < 0 || end+2 >= len(raw) || raw[end+2] != 'Z'
+	}
+	out, err := exec.Command("/bin/ps", "-p", strconv.Itoa(pid), "-o", "stat=").Output()
+	return err != nil || !strings.HasPrefix(strings.TrimSpace(string(out)), "Z")
 }
 
 func procArgs(pid int) []string {
@@ -1061,6 +1126,9 @@ func stopDetachedWorker(ctx context.Context, workRoot string) (bool, error) {
 }
 
 func terminateAndWait(ctx context.Context, pid int, timeout time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
 		if errors.Is(err, syscall.ESRCH) {
 			return nil

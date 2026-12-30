@@ -22,13 +22,32 @@ func writeBrief(out io.Writer, report domain.BriefReport) {
 		writeField(out, "  ", "Conclusion", variant.Conclusion)
 	}
 
-	if judgment := report.LatestJudgment; judgment == nil {
-		fmt.Fprintln(out, "Latest judgment: none")
-	} else {
+	// A summary points into history. A legacy conclusion has no ID, and
+	// a targeted lookup contains one recorded judgment without a latest pointer.
+	judgment := report.LatestJudgment
+	if judgment == nil {
+		for i := range report.History {
+			if report.History[i].Record.ID == report.LatestJudgmentID {
+				judgment = &report.History[i]
+				break
+			}
+		}
+	}
+	selected := judgment == nil && report.LatestJudgmentID == "" && len(report.History) == 1
+	label := "Latest judgment"
+	if selected {
+		label, judgment = "Selected judgment", &report.History[0]
+	}
+	if judgment != nil {
+		fmt.Fprintf(out, "%s: %s\n", label, judgmentName(*judgment))
 		writeJudgment(out, *judgment, names)
+	} else if report.LatestJudgmentID != "" {
+		fmt.Fprintf(out, "Latest judgment: %s\n", report.LatestJudgmentID)
+	} else {
+		fmt.Fprintln(out, "Latest judgment: none")
 	}
 
-	if len(report.History) > 0 {
+	if !selected && len(report.History) > 0 {
 		fmt.Fprintf(out, "History: %d judgments\n", len(report.History))
 		for _, judgment := range report.History {
 			record := judgment.Record
@@ -48,6 +67,9 @@ func writeBrief(out io.Writer, report domain.BriefReport) {
 		fmt.Fprintln(out, "Variants:")
 		for _, variant := range report.Variants {
 			fmt.Fprintf(out, "  %s@r%d tree=%s", names.VariantName(variant.VariantName), variant.Revision, variant.CodeTreeHash)
+			if variant.LatestJudgmentID != "" {
+				fmt.Fprintf(out, " judgment=%s", variant.LatestJudgmentID)
+			}
 			if variant.LatestJudgment != nil && variant.LatestJudgment.Record.Decision != "" {
 				fmt.Fprintf(out, " decision=%s", variant.LatestJudgment.Record.Decision)
 			}
@@ -58,6 +80,20 @@ func writeBrief(out io.Writer, report domain.BriefReport) {
 			writeField(out, "    ", "Note", variant.Note)
 			writeField(out, "    ", "Conclusion", variant.Conclusion)
 		}
+	}
+	// Full responses nest these judgments in the variants. A summary
+	// carries the same details once in a separate collection.
+	writeVariantJudgment := func(j domain.BriefJudgment) {
+		fmt.Fprintf(out, "Variant judgment: %s\n", judgmentName(j))
+		writeJudgment(out, j, names)
+	}
+	for _, variant := range report.Variants {
+		if variant.LatestJudgment != nil {
+			writeVariantJudgment(*variant.LatestJudgment)
+		}
+	}
+	for _, j := range report.VariantJudgments {
+		writeVariantJudgment(j)
 	}
 	writeLineage(out, report.Lineage, names)
 	writeLinkedPlans(out, report.LinkedPlans)
@@ -105,6 +141,7 @@ func writeLinkedPlans(out io.Writer, plans []domain.BriefLinkedPlan) {
 			fmt.Fprintf(out, " design_verification=%s", plan.DesignVerificationStatus)
 		}
 		fmt.Fprintln(out)
+		writeField(out, "    ", "design_verification_reason", plan.DesignVerificationReason)
 		writeField(out, "    ", "Hypothesis", plan.Hypothesis)
 		writeField(out, "    ", "Acceptance", plan.AcceptanceSummary)
 	}
@@ -150,7 +187,6 @@ func evidenceStatus(judgment domain.BriefJudgment) domain.EvidenceStatus {
 
 func writeJudgment(out io.Writer, judgment domain.BriefJudgment, names *domain.CurrentNames) {
 	record := judgment.Record
-	fmt.Fprintf(out, "Latest judgment: %s\n", judgmentName(judgment))
 	writeField(out, "  ", "Variant", names.VariantName(record.VariantName))
 	writeField(out, "  ", "Decision", record.Decision)
 	writeField(out, "  ", "Plan", record.PlanID)
@@ -184,6 +220,13 @@ func writeJudgment(out io.Writer, judgment domain.BriefJudgment, names *domain.C
 		writeCompareLimitations(out, "  ", interpretation.Limitations, names)
 	}
 
+	for _, ev := range record.MoreEvidence {
+		writeField(out, "  ", "Additional evidence", ev.EvidenceID)
+		writeEvidence(out, ev, names)
+		if ev.Interpretation != nil {
+			writeCompareLimitations(out, "  ", ev.Interpretation.Limitations, names)
+		}
+	}
 	if len(judgment.CodeDrift) > 0 {
 		fmt.Fprintln(out, "Code drift:")
 		for _, drift := range judgment.CodeDrift {
@@ -279,7 +322,7 @@ func writeEvidence(out io.Writer, evidence domain.CompareEvidence, names *domain
 			}
 		}
 	}
-	writeCompareWarnings(out, "  ", evidence.Warnings)
+	writeCompareWarnings(out, "  ", evidence.Warnings, names)
 	if evidence.Interpretation != nil {
 		writeInterpretationBody(out, *evidence.Interpretation, names)
 	}

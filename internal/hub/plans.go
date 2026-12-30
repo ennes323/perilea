@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -55,7 +56,7 @@ func (h *Hub) SubmitPlan(ctx context.Context, req transport.SubmitPlanRequest) (
 	if req.ClientRequestID != "" {
 		plan, err := h.store.GetPlanByClientRequestID(ctx, req.ClientRequestID)
 		if err == nil {
-			response, err := h.planSubmission(ctx, plan, true)
+			response, err := h.planSubmission(ctx, plan, true, req.Scratch)
 			response.DryRun = req.DryRun
 			return response, err
 		}
@@ -63,7 +64,7 @@ func (h *Hub) SubmitPlan(ctx context.Context, req transport.SubmitPlanRequest) (
 			return response, err
 		}
 	}
-	if err := req.Spec.Validate(); err != nil {
+	if err := req.Spec.ResolvePriorities(); err != nil {
 		return response, err
 	}
 	if r := req.Spec.Research; r != nil {
@@ -74,9 +75,6 @@ func (h *Hub) SubmitPlan(ctx context.Context, req transport.SubmitPlanRequest) (
 		}
 	}
 	for _, step := range req.Spec.Steps {
-		if _, err := planStepNodes(req.Spec.Scheduling.Nodes, step); err != nil {
-			return response, err
-		}
 		if err := validateEnvMap(step.Env); err != nil {
 			return response, err
 		}
@@ -99,9 +97,10 @@ func (h *Hub) SubmitPlan(ctx context.Context, req transport.SubmitPlanRequest) (
 	}
 	// The stored spec names targets by their initial names, so a rename does not change the plan.
 	spec := req.Spec
-	spec.Experiment, spec.Variants, spec.Arms, spec.Steps = exp.Name, slices.Clone(spec.Variants), slices.Clone(spec.Arms), slices.Clone(spec.Steps)
+	spec.Experiment, spec.Variants, spec.Arms = exp.Name, slices.Clone(spec.Variants), slices.Clone(spec.Arms)
 	saved := domain.SavedPlanSpec{
-		Config: exp.Config, Variants: make(map[string]domain.Variant), StepCode: make(map[string]domain.PlanCode),
+		Scratch: req.Scratch,
+		Config:  exp.Config, Variants: make(map[string]domain.Variant), StepCode: make(map[string]domain.PlanCode),
 	}
 	plan := domain.Plan{
 		ID: domain.NewULID(), ExperimentID: exp.ID, Name: req.Spec.Name,
@@ -187,6 +186,10 @@ func (h *Hub) SubmitPlan(ctx context.Context, req transport.SubmitPlanRequest) (
 		v, err := h.writableVariant(ctx, exp, step.Code)
 		switch {
 		case err == nil:
+			if req.Scratch {
+				v.CurrentName = ""
+				saved.Variants[v.ID] = v
+			}
 			spec.Steps[i].Code, code = v.Name, domain.PlanCode{Key: v.ID, Commit: v.SnapshotCommit, Tree: v.CodeTreeHash}
 		case errors.Is(err, domain.ErrNotFound):
 			code, err = h.resolvePlanRef(ctx, exp, step.Code, target, req.DryRun)
@@ -201,14 +204,36 @@ func (h *Hub) SubmitPlan(ctx context.Context, req transport.SubmitPlanRequest) (
 		saved.StepCode[step.Name] = code
 	}
 	saved.PlanSpec = spec
+	for _, step := range spec.Steps {
+		for _, alias := range slices.Sorted(maps.Keys(step.Uses)) {
+			ref, _ := domain.ParseUseRef(step.Uses[alias])
+			if ref.Kind != domain.UseRefRun {
+				continue
+			}
+			input, err := h.resolveExternalInput(ctx, exp.ID, step, alias, ref, true, saved.Scratch)
+			if err != nil {
+				return response, fmt.Errorf("step %s input %s: %w", step.Name, alias, err)
+			}
+			saved.HubExternalInputs = append(saved.HubExternalInputs, input)
+		}
+	}
 	expanded, err := scheduler.Expand(plan.ID, spec, variantIDs)
 	if err != nil {
 		return response, err
 	}
-	saved.Inputs, err = h.resolveRunInputs(ctx, exp.Config, req.DryRun)
+	// Validate the placements that will actually run. Every arm may have
+	// replaced a base step's allowlist, including with an explicit empty list.
+	for _, entry := range expanded.Slots {
+		if _, err := planStepPlacement(saved, entry.Step); err != nil {
+			return response, err
+		}
+	}
+	var releaseWeights func()
+	saved.Inputs, releaseWeights, err = h.resolveRunInputs(ctx, exp.Config, req.DryRun)
 	if err != nil {
 		return response, err
 	}
+	defer releaseWeights()
 	plan.Spec, err = json.Marshal(saved)
 	if err != nil {
 		return response, err
@@ -216,6 +241,9 @@ func (h *Hub) SubmitPlan(ctx context.Context, req transport.SubmitPlanRequest) (
 
 	slots := make([]domain.PlanSlot, 0, len(expanded.Slots))
 	for _, entry := range expanded.Slots {
+		if req.Scratch {
+			entry.Slot.VariantID = ""
+		}
 		slots = append(slots, entry.Slot)
 	}
 	if req.DryRun {
@@ -227,6 +255,20 @@ func (h *Hub) SubmitPlan(ctx context.Context, req transport.SubmitPlanRequest) (
 		dependent[dep.SlotID] = true
 	}
 	h.reconcileMu.Lock()
+	// Teardown can fence a worker after preflight while its ledger locations
+	// are still present. Hold the fence lock until the protection rows commit.
+	if len(saved.HubExternalInputs) > 0 {
+		for _, step := range saved.Steps {
+			if _, err := h.verifyExternalInputs(ctx, exp.ID, saved, step); err != nil {
+				h.reconcileMu.Unlock()
+				var pending *checkpointRead
+				if errors.As(err, &pending) {
+					return response, fmt.Errorf("%w: checkpoint changed during submission: %s", domain.ErrPrecondition, pending.path)
+				}
+				return response, err
+			}
+		}
+	}
 	h.workspaceGate.RLock()
 	plan, _, existed, err := h.store.CreatePlanWithSlots(ctx, plan, slots, expanded.Deps)
 	if err != nil || existed {
@@ -237,7 +279,7 @@ func (h *Hub) SubmitPlan(ctx context.Context, req transport.SubmitPlanRequest) (
 		if err != nil {
 			return response, err
 		}
-		return h.planSubmission(ctx, plan, true)
+		return h.planSubmission(ctx, plan, true, req.Scratch)
 	}
 	h.dirtyPlans = true
 	var operationErr error
@@ -255,7 +297,7 @@ func (h *Hub) SubmitPlan(ctx context.Context, req transport.SubmitPlanRequest) (
 	h.reconcileMu.Unlock()
 	pinnedRefs := make([]string, 0, len(pendingRefs))
 	for i, ref := range pendingRefs {
-		if _, err := h.git.SnapshotRef(context.WithoutCancel(ctx), "", ref, planRefs[i], ""); err != nil {
+		if _, err := h.git.SnapshotRef(context.WithoutCancel(ctx), "", ref, planRefs[i]); err != nil {
 			operationErr = errors.Join(operationErr, fmt.Errorf("pin plan ref %s: %w", planRefs[i], err))
 			continue
 		}
@@ -269,18 +311,23 @@ func (h *Hub) SubmitPlan(ctx context.Context, req transport.SubmitPlanRequest) (
 	if h.daemonCtx.Err() != nil {
 		return transport.SubmitPlanResponse{Plan: plan}, errors.Join(operationErr, h.daemonCtx.Err())
 	}
-	response, err = h.planSubmission(context.WithoutCancel(ctx), plan, false)
+	response, err = h.planSubmission(context.WithoutCancel(ctx), plan, false, req.Scratch)
+	if err == nil {
+		operationErr = submissionErrors(operationErr, plan.ID, response.Runs, &response.Warnings)
+	}
 	return response, errors.Join(operationErr, err)
 }
 
 func (h *Hub) previewPlan(ctx context.Context, plan domain.Plan, spec domain.SavedPlanSpec, expanded scheduler.ExpandResult, slots []domain.PlanSlot) (transport.SubmitPlanResponse, error) {
 	response := transport.SubmitPlanResponse{DryRun: true, Plan: plan, Slots: slots, Warnings: planSpecWarnings(spec.PlanSpec)}
 	var err error
-	response.DesignVerification, err = h.research().verifyPlanPreSubmit(ctx, plan.ExperimentID, spec.PlanSpec)
-	if err != nil {
-		return response, err
+	if !spec.Scratch {
+		response.DesignVerification, err = h.research().verifyPlanPreSubmit(ctx, plan.ExperimentID, spec.PlanSpec)
+		if err != nil {
+			return response, err
+		}
+		response.Warnings = append(response.Warnings, compare.FormatDesignWarnings(response.DesignVerification)...)
 	}
-	response.Warnings = append(response.Warnings, compare.FormatDesignWarnings(response.DesignVerification)...)
 	created := make(map[string]runOutputs)
 	depsBySlot := slotDependencies(expanded.Deps)
 	state := scheduler.DAGState{PlanStatus: plan.Status, Spec: spec.PlanSpec, Slots: slices.Clone(slots), Deps: expanded.Deps}
@@ -303,7 +350,7 @@ func (h *Hub) previewPlan(ctx context.Context, plan domain.Plan, spec domain.Sav
 		for _, id := range decision.ReadySlots {
 			i := index[id]
 			slot, entry := state.Slots[i], expanded.Slots[i]
-			bindings, runDeps, err := h.planSlotInputs(ctx, slot, entry.Step, byID, depsBySlot[id])
+			bindings, runDeps, err := h.slotInputs(ctx, plan, spec, slot, entry.Step, byID, depsBySlot[id])
 			switch {
 			case errors.Is(err, domain.ErrNotFound):
 				slot.Status = domain.PlanSlotStatusBlocked
@@ -318,7 +365,7 @@ func (h *Hub) previewPlan(ctx context.Context, plan domain.Plan, spec domain.Sav
 				h.reconcileMu.RLock()
 				candidate, reused, err := h.reusablePlanRun(ctx, spec, entry.Step, run.IdempotencyKey)
 				blocked := errors.Is(err, domain.ErrConflict)
-				if err == nil && !reused && run.Scope == domain.RunScopePlan {
+				if err == nil && !reused && slot.Scope == domain.PlanSlotScopePlan {
 					err = h.previewCollectedInputs(ctx, state.Slots, runDeps)
 					if errors.Is(err, domain.ErrNotFound) {
 						blocked = true
@@ -353,7 +400,7 @@ func (h *Hub) previewPlan(ctx context.Context, plan domain.Plan, spec domain.Sav
 						response.Slots[i] = slot
 					}
 				} else {
-					if spec.Scheduling.ShouldReuseCompleted() {
+					if !spec.Scratch && spec.Scheduling.ShouldReuseCompleted() {
 						created[run.IdempotencyKey] = declaredOutputs(entry.Step.Artifacts, planResultFiles(spec.Config, entry.Step))
 					}
 					response.CreatedCount++
@@ -367,11 +414,11 @@ func (h *Hub) previewPlan(ctx context.Context, plan domain.Plan, spec domain.Sav
 			response.PendingDownstreamCount++
 		}
 	}
-	response.CurrentNames, err = h.experimentCurrentNames(ctx, plan.ExperimentID, response)
+	response.CurrentNames, err = h.planCurrentNames(ctx, plan.ExperimentID, spec, response.DesignVerification)
 	return response, err
 }
 
-// Dry runs have no stored plan for buildUpstreamManifest. Check the same
+// Dry runs have no stored plan for upstreamManifest. Check the same
 // collected paths in slot order, including only participating upstream runs.
 func (h *Hub) previewCollectedInputs(ctx context.Context, slots []domain.PlanSlot, deps []domain.RunDep) error {
 	upstream := make(map[string]bool, len(deps))
@@ -415,23 +462,76 @@ func (h *Hub) resolvePlanRef(ctx context.Context, exp domain.Experiment, ref, ta
 		return domain.PlanCode{}, fmt.Errorf("%w: Git ref %q", domain.ErrNotFound, ref)
 	}
 
-	snapshot, err := h.git.SnapshotRef(ctx, "", ref, target, "")
+	snapshot, err := h.git.SnapshotRef(ctx, "", ref, target)
 	if errors.Is(err, domain.ErrNotFound) {
-		snapshot, err = h.git.SnapshotRef(ctx, exp.RepoPath, ref, target, "")
+		snapshot, err = h.git.SnapshotRef(ctx, exp.RepoPath, ref, target)
 	}
 	return domain.PlanCode{Key: "code", Commit: snapshot.SnapshotCommit, Tree: snapshot.CodeTreeHash}, err
 }
 
 func readGitObject(ctx context.Context, dir, object string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--verify", "--quiet", "--end-of-options", object)
+	cmd := readGitCommand(ctx, dir, "rev-parse", "--verify", "--quiet", "--end-of-options", object)
+	out, err := cmd.Output()
+	return strings.TrimSpace(string(out)), err
+}
+
+func readGitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
 	for _, entry := range os.Environ() {
 		if !strings.HasPrefix(entry, "GIT_") {
 			cmd.Env = append(cmd.Env, entry)
 		}
 	}
 	cmd.Env = append(cmd.Env, "GIT_OPTIONAL_LOCKS=0", "GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0")
-	out, err := cmd.Output()
-	return strings.TrimSpace(string(out)), err
+	return cmd
+}
+
+// Only inspection responses materialize the default. Stored plan bytes and
+// canonical PlanSpec JSON (including unknown fields and exact numbers) stay intact.
+func inspectPlan(plan *domain.Plan, runs []domain.Run, verification *domain.PlanDesignVerification) error {
+	if len(runs) == 0 {
+		displayCancelledDesign(*plan, verification)
+	}
+	var spec map[string]json.RawMessage
+	if err := json.Unmarshal(plan.Spec, &spec); err != nil {
+		return err
+	}
+	if spec == nil {
+		return nil
+	}
+	var scheduling map[string]json.RawMessage
+	if raw := spec["scheduling"]; raw != nil {
+		if err := json.Unmarshal(raw, &scheduling); err != nil {
+			return err
+		}
+	}
+	if scheduling["max_retries"] != nil {
+		return nil
+	}
+	if scheduling == nil {
+		scheduling = make(map[string]json.RawMessage)
+	}
+	scheduling["max_retries"] = json.RawMessage("0")
+	raw, err := json.Marshal(scheduling)
+	if err != nil {
+		return err
+	}
+	spec["scheduling"] = raw
+	plan.Spec, err = json.Marshal(spec)
+	return err
+}
+
+// Call only for a display snapshot with no bound runs. The comparison and
+// conclusion paths must never include mutable plan status in frozen evidence.
+func displayCancelledDesign(plan domain.Plan, verification *domain.PlanDesignVerification) string {
+	if plan.Status != domain.PlanStatusCancelled || verification == nil || verification.Status != domain.DesignVerificationPending {
+		return ""
+	}
+	const reason = "Plan cancelled before any run was bound."
+	verification.Status = domain.DesignVerificationUnverified
+	verification.Phase = "observed"
+	verification.Findings = append(verification.Findings, domain.DesignFinding{Kind: domain.DesignFindingNoSucceededRuns, Phase: verification.Phase, Message: reason})
+	return reason
 }
 
 func (h *Hub) GetPlan(ctx context.Context, planID string) (transport.PlanDetailResponse, error) {
@@ -441,16 +541,26 @@ func (h *Hub) GetPlan(ctx context.Context, planID string) (transport.PlanDetailR
 	if err != nil {
 		return result, err
 	}
-	if result.DesignVerification, err = h.research().verifyPlanSnapshot(ctx, result.Plan, result.Slots, result.Runs); err != nil {
+	saved, err := decodeSavedPlanSpec(result.Plan)
+	if err != nil {
 		return result, err
 	}
-	result.CurrentNames, err = h.experimentCurrentNames(ctx, result.Plan.ExperimentID, result)
+	if saved.Research != nil && !saved.Scratch {
+		result.DesignVerification, err = h.research().verifySavedPlanSnapshot(ctx, result.Plan, saved, result.Slots, result.Runs)
+		if err != nil {
+			return result, err
+		}
+	}
+	if err := inspectPlan(&result.Plan, result.Runs, result.DesignVerification); err != nil {
+		return result, err
+	}
+	result.CurrentNames, err = h.planCurrentNames(ctx, result.Plan.ExperimentID, saved, result.DesignVerification)
 	return result, err
 }
 
 func (s *researchService) verifyPlanSnapshot(ctx context.Context, plan domain.Plan, slots []domain.PlanSlot, runs []domain.Run) (*domain.PlanDesignVerification, error) {
 	saved, err := decodeSavedPlanSpec(plan)
-	if err != nil || saved.Research == nil {
+	if err != nil || saved.Research == nil || saved.Scratch {
 		return nil, err
 	}
 	return s.verifySavedPlanSnapshot(ctx, plan, saved, slots, runs)
@@ -460,7 +570,7 @@ func (s *researchService) verifyPlanSnapshot(ctx context.Context, plan domain.Pl
 // each arm from the captured slots and runs before reading config files.
 func (s *researchService) verifySavedPlanSnapshot(ctx context.Context, plan domain.Plan, saved domain.SavedPlanSpec, slots []domain.PlanSlot, runs []domain.Run) (*domain.PlanDesignVerification, error) {
 	if !saved.HasArms() {
-		return s.verifyPlanObservedWithSpec(ctx, plan, saved, runs, true, nil, nil)
+		return s.verifyPlanObservedWithSpec(ctx, plan, saved, runs, true, nil)
 	}
 	byID := make(map[string]domain.Run, len(runs))
 	for _, run := range runs {
@@ -484,15 +594,37 @@ func (s *researchService) verifySavedPlanSnapshot(ctx context.Context, plan doma
 	if err != nil {
 		return nil, err
 	}
-	return compare.VerifyPlanObservedObservations(saved.PlanSpec, observations, nil, findings, false), nil
+	return verifyArmObservations(saved.PlanSpec, observations, findings)
 }
 
-func (h *Hub) experimentCurrentNames(ctx context.Context, experimentID string, report any) (*domain.CurrentNames, error) {
+func (h *Hub) planCurrentNames(ctx context.Context, experimentID string, spec domain.SavedPlanSpec, design *domain.PlanDesignVerification) (*domain.CurrentNames, error) {
 	exp, err := h.store.GetExperimentByID(ctx, experimentID)
 	if err != nil {
 		return nil, err
 	}
-	return reportCurrentNames(ctx, h.store, exp, report)
+	t := newTargets(spec.Experiment)
+	for _, v := range spec.Variants {
+		t.variants[v.Name] = true
+	}
+	for _, name := range spec.PlanSpec.Variants {
+		t.variants[name] = true
+	}
+	for _, arm := range spec.Arms {
+		t.variants[arm.Code] = true
+	}
+	for _, step := range spec.Steps {
+		if code, ok := spec.StepCode[step.Name]; ok && code.Key != "code" {
+			t.variants[step.Code] = true
+		}
+	}
+	if spec.Research != nil && !spec.HasArms() {
+		t.variants[spec.Research.Baseline] = true
+		for name := range spec.Research.ChangedVarsByArm {
+			t.variants[name] = true
+		}
+	}
+	t.design(design, spec.HasArms())
+	return reportCurrentNames(ctx, h.store, exp, t)
 }
 
 // getPlanRLocked requires h.reconcileMu.RLock (or Lock).
@@ -533,7 +665,7 @@ func (h *Hub) getPlanRLocked(ctx context.Context, planID string) (transport.Plan
 	return result, nil
 }
 
-func (h *Hub) planSubmission(ctx context.Context, plan domain.Plan, existed bool) (transport.SubmitPlanResponse, error) {
+func (h *Hub) planSubmission(ctx context.Context, plan domain.Plan, existed, scratch bool) (transport.SubmitPlanResponse, error) {
 	h.reconcileMu.RLock()
 	detail, err := h.getPlanRLocked(ctx, plan.ID)
 	h.reconcileMu.RUnlock()
@@ -555,9 +687,12 @@ func (h *Hub) planSubmission(ctx context.Context, plan domain.Plan, existed bool
 	if err != nil {
 		return result, err
 	}
+	if saved.Scratch != scratch {
+		return transport.SubmitPlanResponse{}, fmt.Errorf("%w: client_request_id belongs to a different scratch mode", domain.ErrConflict)
+	}
 	result.Warnings = planSpecWarnings(saved.PlanSpec)
 	result.Warnings = append(result.Warnings, h.capacityWarnings(ctx, result.Runs)...)
-	if saved.Research != nil {
+	if saved.Research != nil && !saved.Scratch {
 		dv, err := h.research().verifySavedPlanSnapshot(ctx, detail.Plan, saved, detail.Slots, detail.Runs)
 		if err != nil {
 			return result, err
@@ -567,10 +702,13 @@ func (h *Hub) planSubmission(ctx context.Context, plan domain.Plan, existed bool
 		if err != nil {
 			return result, err
 		}
-		preSubmit := compare.VerifyPlanPreSubmit(saved.PlanSpec, drifts)
+		preSubmit, err := verifyPreSubmitBudget(saved.PlanSpec, drifts)
+		if err != nil {
+			return result, err
+		}
 		result.Warnings = append(result.Warnings, compare.FormatDesignWarnings(preSubmit)...)
 	}
-	result.CurrentNames, err = h.experimentCurrentNames(ctx, detail.Plan.ExperimentID, result)
+	result.CurrentNames, err = h.planCurrentNames(ctx, detail.Plan.ExperimentID, saved, result.DesignVerification)
 	return result, err
 }
 
@@ -611,9 +749,29 @@ func planStepPlacement(spec domain.SavedPlanSpec, step domain.PlanStepSpec) ([]s
 func newPlanRun(plan domain.Plan, spec domain.SavedPlanSpec, slot domain.PlanSlot, step domain.PlanStepSpec, bindings []domain.UpstreamBinding) (domain.Run, error) {
 	run := domain.Run{
 		ID: domain.NewULID(), CreatedByPlanID: plan.ID, ExperimentID: plan.ExperimentID,
-		Scope: domain.RunScopeMatrix, Status: domain.RunStatusQueued, Priority: domain.DefaultRunPriority,
+		Scope: domain.RunScopeMatrix, Status: domain.RunStatusQueued, Priority: step.RunPriority(),
 		StepName: step.Name, Kind: step.EffectiveKind(), Command: step.Command,
 		GPUMemoryMiB: step.GPUMemoryMiB,
+	}
+	// Scratch slots retain their matrix identity in VariantKey. Resolve
+	// the code from the submission snapshot even after renames or revisions.
+	if spec.Scratch && slot.Scope == domain.PlanSlotScopeMatrix {
+		slot.VariantID = slot.VariantKey
+		if spec.HasArms() {
+			arm, err := slotArm(spec.PlanSpec, slot)
+			if err != nil {
+				return run, err
+			}
+			for id, v := range spec.Variants {
+				if v.Name == arm.Code {
+					slot.VariantID = id
+					break
+				}
+			}
+		}
+		if spec.Variants[slot.VariantID].ID == "" {
+			return run, fmt.Errorf("%w: scratch slot %s has no saved code", domain.ErrNotFound, slot.ID)
+		}
 	}
 	key := slot.VariantID
 	if slot.Scope == domain.PlanSlotScopePlan {
@@ -633,6 +791,15 @@ func newPlanRun(plan domain.Plan, spec domain.SavedPlanSpec, slot domain.PlanSlo
 			if err != nil {
 				return run, err
 			}
+			if _, overridden := arm.Steps[step.Name]; overridden {
+				// Keep pre-override keys stable. Placement-specific runs have a
+				// separate reuse key, while fingerprints still describe research inputs.
+				digest, err := domain.CanonicalDigest(map[string]any{"variant": key, "gpus": step.GPUs, "gpu_memory_mib": step.GPUMemoryMiB, "nodes": step.Nodes, "pool": spec.Scheduling.Nodes})
+				if err != nil {
+					return run, err
+				}
+				key = "arm-resources:v1:" + digest
+			}
 			run.Command = domain.AssembleArmCommand(step.Command, arm.ExtraArgs[step.Name])
 			maps.Copy(vars, arm.Vars)
 		}
@@ -641,14 +808,26 @@ func newPlanRun(plan domain.Plan, spec domain.SavedPlanSpec, slot domain.PlanSlo
 		run.VariantID, run.VariantRevision = v.ID, &v.Revision
 		run.SnapshotCommit, run.CodeTreeHash = v.SnapshotCommit, v.CodeTreeHash
 	}
+	if spec.Scratch {
+		run.Scope = domain.RunScopeScratch
+		run.BaseVariantID = run.VariantID
+		if code := spec.StepCode[step.Name]; slot.Scope == domain.PlanSlotScopePlan && code.Key != "code" {
+			run.BaseVariantID = code.Key
+		}
+		if run.BaseVariantID == "" {
+			// A plan-scoped step can name a Git ref directly.
+			run.SourceCommit = run.SnapshotCommit
+		} else {
+			run.SourceCommit = spec.Variants[run.BaseVariantID].SourceCommit
+		}
+		run.VariantID, run.VariantRevision = "", nil
+	}
+	// A resume is a fresh run, even for the same checkpoint and command.
+	if slices.ContainsFunc(spec.HubExternalInputs, func(in domain.SavedPlanExternalInput) bool { return in.Step == step.Name }) {
+		key = "resume:" + slot.ID
+	}
 	err := prepareRunIdentity(&run, key, spec.Config, spec.Inputs, step.VenvPath, mergeEnv(spec.Config.Env, step.Env), bindings)
 	return run, err
-}
-
-func (h *Hub) AdvancePlans(ctx context.Context) error {
-	h.reconcileMu.Lock()
-	defer h.reconcileMu.Unlock()
-	return h.advancePlansLocked(ctx)
 }
 
 // advancePlansLocked requires h.reconcileMu.Lock.
@@ -656,8 +835,36 @@ func (h *Hub) advancePlansLocked(ctx context.Context) error {
 	return h.advancePlansForPassLocked(ctx, make(planSpecs))
 }
 
+type checkpointFailuresKey struct{}
+
 // advancePlansForPassLocked requires h.reconcileMu.Lock.
 func (h *Hub) advancePlansForPassLocked(ctx context.Context, specs planSpecs) error {
+	// A digest miss invalidates all mutable plan/slot observations. Restart
+	// from active plans after dropping both locks for the file read.
+	// Record per-pass read errors by path so a failing copy lets sibling copies
+	// run and an unreadable plan becomes a per-plan schedulingFailure without
+	// stalling later active plans or looping on a continuously mutating file.
+	failed := make(map[string]error)
+	passCtx := context.WithValue(ctx, checkpointFailuresKey{}, failed)
+	for {
+		err := h.advanceCheckedPlansLocked(passCtx, specs)
+		var pending *checkpointRead
+		if !errors.As(err, &pending) {
+			return err
+		}
+		h.reconcileMu.Unlock()
+		readErr := h.readCheckpoint(ctx, pending)
+		h.reconcileMu.Lock()
+		if readErr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			failed[pending.path] = readErr
+		}
+	}
+}
+
+func (h *Hub) advanceCheckedPlansLocked(ctx context.Context, specs planSpecs) error {
 	// A cancellation waiter can resume after Close has drained its operation.
 	if h.daemonCtx.Err() != nil {
 		return nil
@@ -674,7 +881,11 @@ func (h *Hub) advancePlansForPassLocked(ctx context.Context, specs planSpecs) er
 	var advanceErr error
 	for _, plan := range plans {
 		if err := h.advancePlanLocked(ctx, plan, specs); err != nil {
-			advanceErr = errors.Join(advanceErr, fmt.Errorf("advance plan %s: %w", plan.ID, err))
+			var pending *checkpointRead
+			if errors.As(err, &pending) {
+				return pending
+			}
+			advanceErr = errors.Join(advanceErr, &schedulingFailure{planID: plan.ID, cause: fmt.Errorf("advance plan %s: %w", plan.ID, err)})
 		}
 	}
 	h.dirtyPlans = advanceErr != nil
@@ -722,8 +933,13 @@ func (h *Hub) advancePlanLocked(ctx context.Context, plan domain.Plan, specs pla
 				case domain.RunStatusFailed:
 					retry, err := h.retrySlotLocked(ctx, run, slot, spec, nil, true)
 					switch {
-					case errors.Is(err, errRetryDeferred):
+					case errors.Is(err, errRetryDeferred), errors.Is(err, errCleaningInput):
 						// Completion dirties plans again. Other slots can progress now.
+					case errors.Is(err, store.ErrExternalInput), errors.Is(err, errRetryInputMissing), errors.Is(err, errInvalidSavedOutput):
+						if _, err := h.blockPlanSlotLocked(ctx, slot, err); err != nil {
+							return err
+						}
+						progressed = true
 					case errors.Is(err, errRetryBudget):
 						slot.Status = domain.PlanSlotStatusFailed
 					case err != nil:
@@ -766,7 +982,7 @@ func (h *Hub) advancePlanLocked(ctx context.Context, plan domain.Plan, specs pla
 
 		for _, id := range decision.ReadySlots {
 			slot := byID[id]
-			step, err := planStep(spec, slot.StepName)
+			step, err := domain.EffectiveStep(spec, slot)
 			if err != nil {
 				return err
 			}
@@ -787,12 +1003,23 @@ func (h *Hub) advancePlanLocked(ctx context.Context, plan domain.Plan, specs pla
 	}
 }
 
-func planStep(spec domain.SavedPlanSpec, name string) (domain.PlanStepSpec, error) {
-	i := slices.IndexFunc(spec.Steps, func(step domain.PlanStepSpec) bool { return step.Name == name })
-	if i < 0 {
-		return domain.PlanStepSpec{}, fmt.Errorf("%w: step %q in saved plan", domain.ErrNotFound, name)
+// A shared run takes its placement from its creating plan. Other slots
+// may be aliases, or may have attached after it was queued.
+func (h *Hub) effectiveRunStep(ctx context.Context, saved domain.SavedPlanSpec, run domain.Run) (domain.PlanStepSpec, error) {
+	slot := domain.PlanSlot{StepName: run.StepName}
+	if saved.HasArms() && (run.Scope == domain.RunScopeMatrix || saved.Scratch) {
+		slots, err := h.store.ListSlotsByRunID(ctx, run.ID)
+		if err != nil {
+			return domain.PlanStepSpec{}, err
+		}
+		for _, candidate := range slots {
+			if candidate.PlanID == run.CreatedByPlanID && candidate.StepName == run.StepName {
+				slot = candidate
+				break
+			}
+		}
 	}
-	return spec.Steps[i], nil
+	return domain.EffectiveStep(saved, slot)
 }
 
 func slotDependencies(deps []domain.PlanSlotDep) map[string][]domain.PlanSlotDep {
@@ -803,7 +1030,47 @@ func slotDependencies(deps []domain.PlanSlotDep) map[string][]domain.PlanSlotDep
 	return bySlot
 }
 
+var errCleaningInput = fmt.Errorf("%w: only copy is undergoing ephemeral cleanup", domain.ErrConflict)
+
+// A cleanup fence precedes remote deletion. The ledger still says present
+// until cleanup succeeds. Keep provenance even for an unavailable copy.
+func (h *Hub) usableCopies(ctx context.Context, copies []domain.ArtifactLocation) (bool, error) {
+	cleaning := false
+	for _, loc := range copies {
+		if loc.State != domain.ArtifactLocationStatePresent {
+			continue
+		}
+		if loc.LocationKind == domain.ArtifactLocationKindHub || !h.registry.cleanupInProgress() {
+			return true, nil
+		}
+		busy, err := h.isNodeCleaning(ctx, loc.NodeID)
+		if err != nil {
+			return false, err
+		}
+		if !busy {
+			return true, nil
+		}
+		cleaning = true
+	}
+	if cleaning {
+		return false, errCleaningInput
+	}
+	return false, nil
+}
+
 func (h *Hub) planSlotInputs(ctx context.Context, slot domain.PlanSlot, step domain.PlanStepSpec, slots map[string]domain.PlanSlot, deps []domain.PlanSlotDep) ([]domain.UpstreamBinding, []domain.RunDep, error) {
+	if step.EffectiveScope() == domain.PlanSlotScopePlan || slot.Scope == domain.PlanSlotScopePlan {
+		producers := make(map[string]string)
+		for _, dep := range deps {
+			if dep.ArtifactName == "" {
+				continue
+			}
+			if previous, ok := producers[dep.Alias]; ok && previous != dep.DependsOnSlotID {
+				return nil, nil, domain.PlanUseFanInError(step.Name, dep.Alias, slots[dep.DependsOnSlotID].StepName)
+			}
+			producers[dep.Alias] = dep.DependsOnSlotID
+		}
+	}
 	var bindings []domain.UpstreamBinding
 	var runDeps []domain.RunDep
 	var ids []string
@@ -833,9 +1100,11 @@ func (h *Hub) planSlotInputs(ctx context.Context, slot domain.PlanSlot, step dom
 			}
 			if _, cached := h.blobs.Path(artifact.SHA256); !cached {
 				locations := artifacts.locations[artifact.ID]
-				if !slices.ContainsFunc(locations, func(loc domain.ArtifactLocation) bool {
-					return loc.State == domain.ArtifactLocationStatePresent
-				}) {
+				available, err := h.usableCopies(ctx, locations)
+				if err != nil {
+					return nil, nil, fmt.Errorf("upstream run %s artifact %q: %w", up.CurrentRunID, dep.ArtifactName, err)
+				}
+				if !available {
 					return nil, nil, fmt.Errorf("%w: upstream run %s artifact %q has no present copies", domain.ErrNotFound, up.CurrentRunID, dep.ArtifactName)
 				}
 			}
@@ -854,7 +1123,7 @@ func (h *Hub) planSlotInputs(ctx context.Context, slot domain.PlanSlot, step dom
 }
 
 func (h *Hub) reusablePlanRun(ctx context.Context, spec domain.SavedPlanSpec, step domain.PlanStepSpec, key string) (domain.Run, bool, error) {
-	if !spec.Scheduling.ShouldReuseCompleted() {
+	if spec.Scratch || !spec.Scheduling.ShouldReuseCompleted() {
 		return domain.Run{}, false, nil
 	}
 	candidates, err := h.store.ListReusableRunsByIdempotencyKey(ctx, key)
@@ -876,6 +1145,9 @@ func (h *Hub) reusablePlanRun(ctx context.Context, spec domain.SavedPlanSpec, st
 }
 
 func (h *Hub) canReusePlanRun(ctx context.Context, spec domain.SavedPlanSpec, step domain.PlanStepSpec, candidate domain.Run) (bool, error) {
+	if spec.Scratch != (candidate.Scope == domain.RunScopeScratch) {
+		return false, nil
+	}
 	if candidate.Status != domain.RunStatusSucceeded {
 		if err := h.checkActivePlacement(ctx, spec, step, candidate); err != nil {
 			return false, err
@@ -953,7 +1225,11 @@ func (h *Hub) compatibleOutputs(ctx context.Context, candidate domain.Run, arts 
 	prefix := "/runs/" + candidate.ID + "/out/"
 	for _, art := range artifacts {
 		copies := locations[art.ID]
-		if !slices.ContainsFunc(copies, func(loc domain.ArtifactLocation) bool { return loc.State == domain.ArtifactLocationStatePresent }) {
+		available, err := h.usableCopies(ctx, copies)
+		if err != nil && !errors.Is(err, errCleaningInput) {
+			return false, err
+		}
+		if !available {
 			continue
 		}
 		// Relay may leave only a Hub copy. Retain the deleted producer's provenance.
@@ -968,7 +1244,7 @@ func (h *Hub) compatibleOutputs(ctx context.Context, candidate domain.Run, arts 
 	return declaredOutputs(produced, nil).satisfies(arts, results), nil
 }
 
-// The idempotency key ignores placement, so a slot may attach to an unfinished run
+// Legacy idempotency keys ignore placement, so a slot may attach to an unfinished run
 // only when that run can start wherever the slot allows and takes the same GPUs.
 // Otherwise the slot would wait on, or run under, constraints it never declared.
 func (h *Hub) checkActivePlacement(ctx context.Context, spec domain.SavedPlanSpec, step domain.PlanStepSpec, run domain.Run) error {
@@ -1001,7 +1277,7 @@ func (h *Hub) checkActivePlacement(ctx context.Context, spec domain.SavedPlanSpe
 	if haveGPUMem != step.GPUMemoryMiB {
 		return fmt.Errorf("%w: run %s has gpu_memory_mib=%d, but step %q needs %d", domain.ErrConflict, run.ID, haveGPUMem, step.Name, step.GPUMemoryMiB)
 	}
-	if haveGPUs == step.GPUs && within && (run.Scope == domain.RunScopePlan) == (step.EffectiveScope() == domain.PlanSlotScopePlan) {
+	if haveGPUs == step.GPUs && within && (spec.Scratch || (run.Scope == domain.RunScopePlan) == (step.EffectiveScope() == domain.PlanSlotScopePlan)) {
 		return nil
 	}
 	return fmt.Errorf("%w: run %s is %s with %d GPUs on nodes %v, but step %q needs %d GPUs on nodes %v; cancel that run or wait for it to finish, then resubmit",
@@ -1023,10 +1299,29 @@ func (h *Hub) blockPlanSlotLocked(ctx context.Context, slot domain.PlanSlot, rea
 	return true, nil
 }
 
+// Existing runs keep their ledger keys. Pending slots and fresh retries
+// create new runs, including from plans saved before name validation.
+var errInvalidSavedOutput = errors.New("invalid saved output")
+
+func validateSavedOutputs(step domain.PlanStepSpec) error {
+	for _, art := range step.Artifacts {
+		if err := domain.ValidateArtifactName(art.Name); err != nil {
+			return fmt.Errorf("%w: %w", errInvalidSavedOutput, err)
+		}
+	}
+	return nil
+}
+
 // bindPlanSlotLocked requires h.reconcileMu.Lock.
 func (h *Hub) bindPlanSlotLocked(ctx context.Context, plan domain.Plan, spec domain.SavedPlanSpec, slot domain.PlanSlot, step domain.PlanStepSpec, slots map[string]domain.PlanSlot, deps []domain.PlanSlotDep) (bool, error) {
-	bindings, runDeps, err := h.planSlotInputs(ctx, slot, step, slots, deps)
-	if errors.Is(err, domain.ErrNotFound) {
+	if err := validateSavedOutputs(step); err != nil {
+		return h.blockPlanSlotLocked(ctx, slot, err)
+	}
+	bindings, runDeps, err := h.slotInputs(ctx, plan, spec, slot, step, slots, deps)
+	if errors.Is(err, errCleaningInput) {
+		return false, nil // Re-evaluate after cleanup, including failed teardown.
+	}
+	if errors.Is(err, store.ErrExternalInput) || errors.Is(err, domain.ErrNotFound) || errors.Is(err, domain.ErrInvalidArgument) {
 		return h.blockPlanSlotLocked(ctx, slot, err)
 	}
 	if err != nil {
@@ -1045,16 +1340,19 @@ func (h *Hub) bindPlanSlotLocked(ctx context.Context, plan domain.Plan, spec dom
 		return false, err
 	}
 	var manifest domain.UpstreamManifest
-	if run.Scope == domain.RunScopePlan && !reuse {
+	if slot.Scope == domain.PlanSlotScopePlan && !reuse {
 		// Check the collected inputs before a run exists. A run bound to an
 		// unreadable manifest would stay queued and fail again on every pass.
-		if manifest, err = h.buildUpstreamManifest(ctx, run, runDeps); errors.Is(err, domain.ErrNotFound) {
+		if manifest, err = h.upstreamManifest(ctx, run, runDeps, planSpecs{plan.ID: spec}); errors.Is(err, domain.ErrNotFound) {
 			return h.blockPlanSlotLocked(ctx, slot, err)
 		} else if err != nil {
 			return false, err
 		}
 	}
 	bound, reused, err := h.store.BindSlotRun(ctx, store.BindSlotRunParams{SlotID: slot.ID, Run: run, ReuseCompleted: reuse, ReuseRunID: candidate.ID, Deps: runDeps})
+	if errors.Is(err, store.ErrExternalInput) {
+		return h.blockPlanSlotLocked(ctx, slot, err)
+	}
 	if errors.Is(err, domain.ErrConflict) && !reuse {
 		// A matching nonterminal run can occupy the ledger's unique active key.
 		// Leave this slot pending so it can create its own run once the key is free.
@@ -1071,12 +1369,219 @@ func (h *Hub) bindPlanSlotLocked(ctx context.Context, plan domain.Plan, spec dom
 		return false, err
 	}
 	if !reused && len(step.Nodes) > 0 {
-		if _, err := h.runMetadata(ctx, bound, plan); err != nil {
+		if _, err := h.runMetadataForPass(ctx, bound, plan, planSpecs{plan.ID: spec}); err != nil {
 			return true, err
 		}
 	}
-	if bound.Scope == domain.RunScopePlan && !reused {
+	if slot.Scope == domain.PlanSlotScopePlan && !reused {
 		_, err = h.saveUpstreamManifest(bound.ID, manifest)
 	}
 	return true, err
+}
+
+func (h *Hub) resolveExternalInput(ctx context.Context, experiment string, step domain.PlanStepSpec, alias string, ref domain.UseRef, allowRead, scratch bool) (domain.SavedPlanExternalInput, error) {
+	var in domain.SavedPlanExternalInput
+	run, err := h.store.GetRunByID(ctx, ref.RunID)
+	if err != nil {
+		return in, err
+	}
+	if !scratch && run.Scope == domain.RunScopeScratch && run.CreatedByPlanID != "" {
+		return in, fmt.Errorf("%w: formal plans cannot resume from scratch DAG run %s", domain.ErrPrecondition, run.ID)
+	}
+	if run.ExperimentID != experiment {
+		return in, fmt.Errorf("%w: producer %s belongs to a different experiment", domain.ErrInvalidArgument, run.ID)
+	}
+	if run.Status != domain.RunStatusSucceeded && !(step.AllowUnsuccessfulInputs && (run.Status == domain.RunStatusFailed || run.Status == domain.RunStatusCancelled)) {
+		return in, fmt.Errorf("%w: producer %s is %s (allow_unsuccessful_inputs permits only failed or cancelled)", domain.ErrPrecondition, run.ID, run.Status)
+	}
+	art, err := h.store.GetArtifactByRunAndName(ctx, run.ID, ref.Artifact)
+	if err != nil {
+		return in, err
+	}
+	if digest, err := hex.DecodeString(art.SHA256); err != nil || len(digest) != 32 {
+		return in, fmt.Errorf("%w: invalid SHA-256 on %s/%s", domain.ErrPrecondition, run.ID, art.Name)
+	}
+	locations, err := h.store.ListArtifactLocations(ctx, art.ID)
+	if err != nil {
+		return in, err
+	}
+	if err := h.verifyCheckpointCopies(ctx, art, locations, allowRead); err != nil {
+		return in, err
+	}
+	// A retired worker location still identifies the original basename.
+	for _, loc := range locations {
+		if loc.LocationKind == domain.ArtifactLocationKindWorker {
+			in.FileName = filepath.Base(loc.AbsPath)
+			break
+		}
+		if loc.State == domain.ArtifactLocationStatePresent {
+			in.FileName = filepath.Base(loc.AbsPath)
+		}
+	}
+	in.Step, in.Alias, in.ArtifactID, in.ArtifactName, in.RunID, in.SHA256 = step.Name, alias, art.ID, art.Name, run.ID, art.SHA256
+	return in, nil
+}
+
+func (h *Hub) verifyExternalInputs(ctx context.Context, experiment string, spec domain.SavedPlanSpec, step domain.PlanStepSpec) ([]domain.RunDep, error) {
+	var deps []domain.RunDep
+	for alias, value := range step.Uses {
+		ref, ok := domain.ParseUseRef(value)
+		if !ok {
+			return nil, fmt.Errorf("%w: invalid saved uses %q", store.ErrExternalInput, value)
+		}
+		if ref.Kind != domain.UseRefRun {
+			continue
+		}
+		current, err := h.resolveExternalInput(ctx, experiment, step, alias, ref, false, spec.Scratch)
+		if err != nil {
+			if errors.Is(err, domain.ErrPrecondition) || errors.Is(err, domain.ErrInvalidArgument) || errors.Is(err, domain.ErrNotFound) {
+				return nil, fmt.Errorf("%w: %w", store.ErrExternalInput, err)
+			}
+			return nil, err
+		}
+		if !slices.Contains(spec.HubExternalInputs, current) {
+			return nil, fmt.Errorf("%w: %w: %s/%s does not match saved artifact and SHA-256", store.ErrExternalInput, domain.ErrPrecondition, ref.RunID, ref.Artifact)
+		}
+		deps = append(deps, current.RunDep())
+	}
+	return deps, nil
+}
+
+func (h *Hub) slotInputs(ctx context.Context, plan domain.Plan, spec domain.SavedPlanSpec, slot domain.PlanSlot, step domain.PlanStepSpec, slots map[string]domain.PlanSlot, deps []domain.PlanSlotDep) ([]domain.UpstreamBinding, []domain.RunDep, error) {
+	bindings, runDeps, err := h.planSlotInputs(ctx, slot, step, slots, deps)
+	if err != nil {
+		return nil, nil, err
+	}
+	inputs, err := h.verifyExternalInputs(ctx, plan.ExperimentID, spec, step)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, in := range inputs {
+		bindings = append(bindings, domain.UpstreamBinding{RunID: in.DependsOnRunID, Alias: in.Alias, ArtifactName: in.ArtifactName, ArtifactSHA256: in.ArtifactSHA256})
+	}
+	return bindings, append(runDeps, inputs...), nil
+}
+
+// A locked caller requests a read and then repeats its admission decision.
+// File identity includes ctime so restoring size and mtime cannot reuse a hash.
+type checkpointRead struct {
+	path    string
+	version blobVersion
+}
+
+func (r *checkpointRead) Error() string { return "checkpoint needs verification: " + r.path }
+
+type checkpointHash struct {
+	version blobVersion
+	digest  string
+}
+
+func (h *Hub) readCheckpoint(ctx context.Context, r *checkpointRead) error {
+	// Hash under the Hub's lifetime context so one cancelled caller cannot fail
+	// concurrent readers sharing the same file version, while still letting each
+	// waiter exit promptly if its own context ends.
+	ch := h.checkpointReads.DoChan(fmt.Sprintf("%q:%v", r.path, r.version), func() (any, error) {
+		if saved, ok := h.checkpointHashes.Load(r.path); ok && saved.(checkpointHash).version == r.version {
+			return nil, nil
+		}
+		digest, size, err := hashRegularFile(h.daemonCtx, r.path)
+		if err != nil {
+			return nil, err
+		}
+		current, err := localBlobVersion(r.path)
+		if err != nil {
+			return nil, err
+		}
+		if size != r.version.size || current != r.version {
+			return nil, fmt.Errorf("%w: checkpoint changed while hashing %q", domain.ErrPrecondition, r.path)
+		}
+		h.checkpointHashes.Store(r.path, checkpointHash{r.version, digest})
+		return nil, nil
+	})
+	select {
+	case res := <-ch:
+		return res.Err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// checkpointFile pairs a digest with the same stat used to accept it.
+// Locked callers use allowRead=false and must restart on a checkpointRead.
+func (h *Hub) checkpointFile(ctx context.Context, path string, allowRead bool) (checkpointHash, error) {
+	if failed, ok := ctx.Value(checkpointFailuresKey{}).(map[string]error); ok {
+		if readErr, seen := failed[path]; seen {
+			return checkpointHash{}, readErr
+		}
+	}
+	version, err := localBlobVersion(path)
+	if err != nil {
+		return checkpointHash{}, err
+	}
+	if saved, ok := h.checkpointHashes.Load(path); ok {
+		hash := saved.(checkpointHash)
+		if hash.version == version {
+			return hash, nil
+		}
+	}
+	pending := &checkpointRead{path, version}
+	if !allowRead {
+		return checkpointHash{}, pending
+	}
+	if err := h.readCheckpoint(ctx, pending); err != nil {
+		return checkpointHash{}, err
+	}
+	return h.checkpointFile(ctx, path, false)
+}
+
+func (h *Hub) verifyCheckpointCopies(ctx context.Context, art domain.Artifact, locations []domain.ArtifactLocation, allowRead bool) error {
+	var unavailable error
+	// A valid Hub copy survives worker cleanup. A stale sibling cannot veto it.
+	for _, kind := range []domain.ArtifactLocationKind{domain.ArtifactLocationKindHub, domain.ArtifactLocationKindWorker} {
+		for _, loc := range locations {
+			if loc.LocationKind != kind || loc.State != domain.ArtifactLocationStatePresent {
+				continue
+			}
+			available, err := h.usableCopies(ctx, []domain.ArtifactLocation{loc})
+			if err != nil {
+				unavailable = errors.Join(unavailable, err)
+				continue
+			}
+			if !available {
+				continue
+			}
+			root := h.cfg.HubHome
+			if kind == domain.ArtifactLocationKindWorker {
+				node, err := h.artifactNode(ctx, loc.NodeID)
+				if err != nil {
+					if !errors.Is(err, domain.ErrNotFound) {
+						unavailable = errors.Join(unavailable, err)
+					}
+					continue
+				}
+				// The remote worker registered the verified digest. Transfers check it again.
+				if node.Mode.IsRemote() {
+					return nil
+				}
+				root = node.WorkRoot
+			}
+			if _, err := artifactRelativePath(root, loc.AbsPath); err != nil {
+				continue
+			}
+			hash, err := h.checkpointFile(ctx, loc.AbsPath, allowRead)
+			if err != nil {
+				if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, domain.ErrInvalidArgument) {
+					unavailable = errors.Join(unavailable, err)
+				}
+				continue
+			}
+			if hash.digest == art.SHA256 && hash.version.size == art.SizeBytes {
+				return nil
+			}
+		}
+	}
+	if unavailable != nil {
+		return unavailable
+	}
+	return fmt.Errorf("%w: %s/%s missing or SHA-256 mismatch", domain.ErrPrecondition, art.RunID, art.Name)
 }

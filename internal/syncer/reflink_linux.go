@@ -27,6 +27,25 @@ func cloneOrCopyFile(ctx context.Context, source *os.File, dest *os.Root, _ *os.
 	return errors.Join(err, file.Close())
 }
 
+func tryCloneFile(source, destDir *os.File, name string) (bool, error) {
+	fd, err := unix.Openat(int(destDir.Fd()), name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC, 0600)
+	if err != nil {
+		return false, err
+	}
+	err = unix.IoctlFileClone(fd, int(source.Fd()))
+	if closeErr := unix.Close(fd); closeErr != nil {
+		return false, errors.Join(err, closeErr)
+	}
+	switch err {
+	case nil:
+		return true, nil
+	case unix.EXDEV, unix.EOPNOTSUPP, unix.EINVAL, unix.ENOSYS, unix.EPERM, unix.ENOTTY:
+		return false, unix.Unlinkat(int(destDir.Fd()), name, 0)
+	default:
+		return false, err
+	}
+}
+
 func copyFileRange(ctx context.Context, source, dest *os.File, srcFD, dstFD int) error {
 	for {
 		if err := ctx.Err(); err != nil {

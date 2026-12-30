@@ -4,11 +4,14 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/spf13/cobra"
 
+	"github.com/ennes323/perilea/internal/domain"
 	"github.com/ennes323/perilea/internal/transport"
 )
 
@@ -25,8 +28,10 @@ func (c *hubCLI) checkout() *cobra.Command {
 		Short: "Extract a run's code snapshot to a local directory",
 		Args:  cobra.ExactArgs(1),
 		RunE: c.action(func(ctx context.Context, client *transport.HubClient, args []string) (any, error) {
+			ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+			defer stop()
 			if dir == "" {
-				return nil, fmt.Errorf("--dir must be a nonempty path")
+				return nil, invalidArg("--dir must be a nonempty path")
 			}
 			if err := os.MkdirAll(dir, 0o755); err != nil {
 				return nil, err
@@ -71,17 +76,24 @@ func (c *hubCLI) artifacts() *cobra.Command {
 		pin := &cobra.Command{
 			Use:   operation.name + " <run>:<name> | --id <artifact-id>",
 			Short: operation.short,
-			Args:  cobra.MaximumNArgs(1),
+			Args: func(cmd *cobra.Command, args []string) error {
+				if cmd.Flags().Changed("id") {
+					if len(args) == 0 && strings.TrimSpace(id) != "" {
+						return nil
+					}
+				} else if len(args) == 1 {
+					return nil
+				}
+				return fmt.Errorf("%w: provide either <run>:<name> or --id <artifact-id>", domain.ErrInvalidArgument)
+			},
 			RunE: c.action(func(ctx context.Context, client *transport.HubClient, args []string) (any, error) {
 				req := transport.PinArtifactRequest{ArtifactID: id, Pinned: operation.pinned}
-				if len(args) > 0 && id == "" {
+				if len(args) > 0 {
 					runID, name, err := splitArtifact(args[0])
 					if err != nil {
 						return nil, err
 					}
 					req.RunID, req.Name = runID, name
-				} else if len(args) > 0 || id == "" {
-					return nil, fmt.Errorf("provide either <run>:<name> or --id <artifact-id>")
 				}
 				return client.PinArtifact(ctx, req)
 			}),
@@ -95,6 +107,8 @@ func (c *hubCLI) artifacts() *cobra.Command {
 		Short: "Download an artifact to the local filesystem",
 		Args:  cobra.ExactArgs(1),
 		RunE: c.action(func(ctx context.Context, client *transport.HubClient, args []string) (any, error) {
+			ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+			defer stop()
 			runID, name, err := splitArtifact(args[0])
 			if err != nil {
 				return nil, err
@@ -103,7 +117,7 @@ func (c *hubCLI) artifacts() *cobra.Command {
 			if target == "" {
 				target = filepath.Base(name)
 				if target == "." || target == ".." || target == string(filepath.Separator) {
-					return nil, fmt.Errorf("no filename in artifact name %q; provide --out", name)
+					return nil, invalidArg("no filename in artifact name %q; provide --out", name)
 				}
 			}
 			if err := transport.FetchArtifactFile(ctx, client, runID, name, target, nil); err != nil {
@@ -135,7 +149,7 @@ func (c *hubCLI) artifacts() *cobra.Command {
 func splitArtifact(target string) (string, string, error) {
 	runID, name, ok := strings.Cut(target, ":")
 	if !ok || runID == "" || name == "" {
-		return "", "", fmt.Errorf("expected <run>:<name>, got %q", target)
+		return "", "", invalidArg("expected <run>:<name>, got %q", target)
 	}
 	return runID, name, nil
 }

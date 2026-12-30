@@ -14,8 +14,31 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/ennes323/perilea/internal/store"
 	"github.com/ennes323/perilea/internal/transport"
 )
+
+func (h *Hub) repairVariantRefs(ctx context.Context) error {
+	revisions, err := h.store.ListAllVariantRevisions(ctx)
+	if err != nil {
+		return err
+	}
+	return h.git.RepairVariantRefs(ctx, revisions)
+}
+
+// Keep publication out of both snapshots. Hashing and streaming the
+// completed files do not need to delay new publications.
+func (h *Hub) backupSnapshots(ctx context.Context, dbPath, bundlePath string) (bool, error) {
+	h.lifecycleMu.Lock()
+	defer h.lifecycleMu.Unlock()
+	if err := h.repairVariantRefs(ctx); err != nil {
+		return false, err
+	}
+	if err := h.store.Backup(ctx, dbPath); err != nil {
+		return false, err
+	}
+	return h.git.BackupBundle(ctx, bundlePath)
+}
 
 // BackupHub writes a gzipped tar archive containing a consistent hot snapshot
 // of hub.db, a self-contained code.bundle (when refs exist), and manifest.json.
@@ -27,19 +50,20 @@ func (h *Hub) BackupHub(ctx context.Context, dst io.Writer) error {
 	defer os.RemoveAll(stage)
 
 	dbPath := filepath.Join(stage, "hub.db")
-	if err := h.store.Backup(ctx, dbPath); err != nil {
+	bundlePath := filepath.Join(stage, "code.bundle")
+	hasBundle, err := h.backupSnapshots(ctx, dbPath, bundlePath)
+	if err != nil {
 		return err
+	}
+	version, err := store.InspectBackup(ctx, dbPath)
+	if err != nil {
+		return fmt.Errorf("verify ledger backup: %w", err)
 	}
 	dbSHA, dbSize, err := hashFile(dbPath)
 	if err != nil {
 		return fmt.Errorf("hash ledger backup: %w", err)
 	}
 
-	bundlePath := filepath.Join(stage, "code.bundle")
-	hasBundle, err := h.git.BackupBundle(ctx, bundlePath)
-	if err != nil {
-		return err
-	}
 	var bundleSHA string
 	var bundleSize int64
 	if hasBundle {
@@ -53,7 +77,7 @@ func (h *Hub) BackupHub(ctx context.Context, dst io.Writer) error {
 	manifest := transport.HubBackupManifest{
 		Version:          h.cfg.Version,
 		HubHome:          h.cfg.HubHome,
-		SchemaVersion:    h.store.SchemaVersion(),
+		SchemaVersion:    version,
 		CreatedAt:        now,
 		HubDBSHA256:      dbSHA,
 		HubDBBytes:       dbSize,

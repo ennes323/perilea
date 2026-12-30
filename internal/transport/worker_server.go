@@ -1,15 +1,22 @@
 package transport
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 
 	"github.com/ennes323/perilea/internal/domain"
 )
 
-func NewWorkerHTTPHandler(h WorkerHandler) http.Handler {
+func NewWorkerHTTPHandler(h workerCoreHandler) http.Handler {
 	mux := http.NewServeMux()
+	if health, ok := h.(WorkerHealthReader); ok {
+		mux.HandleFunc("GET /v1/health", serveJSON(func(r *http.Request) (WorkerHealthResponse, error) {
+			return health.Health(r.Context())
+		}))
+	}
 	mux.HandleFunc("GET /v1/probe", serveJSON(func(r *http.Request) (WorkerProbe, error) {
 		return h.Probe(r.Context())
 	}))
@@ -23,6 +30,12 @@ func NewWorkerHTTPHandler(h WorkerHandler) http.Handler {
 		return h.DeleteRunOutputs(r.Context(), r.PathValue("runID"), req)
 	}))
 	mux.HandleFunc("GET /v1/runs/{runID}/logs", serveLogs(h.LogsTail))
+	if outputs, ok := h.(RunOutputReader); ok {
+		mux.HandleFunc("GET /v1/runs/{runID}/outputs", serveJSON(func(r *http.Request) (RunOutputsListResponse, error) {
+			return outputs.ListRunOutputs(r.Context(), r.PathValue("runID"))
+		}))
+		mux.HandleFunc("GET /v1/runs/{runID}/outputs/tail", serveRunOutputTail(outputs.TailRunOutput))
+	}
 	mux.HandleFunc("PUT /v1/cache/trees/{treeHash}", func(w http.ResponseWriter, r *http.Request) {
 		if err := h.UploadTreeTar(r.Context(), r.PathValue("treeHash"), r.Body); err != nil {
 			WriteError(w, err)
@@ -78,6 +91,28 @@ func NewWorkerHTTPHandler(h WorkerHandler) http.Handler {
 		}
 	})
 	return mux
+}
+
+func serveRunOutputTail(call func(context.Context, string, RunOutputTailRequest) (RunOutputTailResponse, error)) http.HandlerFunc {
+	return serveJSON(func(r *http.Request) (RunOutputTailResponse, error) {
+		query, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil || len(query["path"]) != 1 {
+			return RunOutputTailResponse{}, fmt.Errorf("%w: invalid output query or missing path", domain.ErrInvalidArgument)
+		}
+		req := RunOutputTailRequest{Path: query.Get("path")}
+		for key, dst := range map[string]*int{"tail": &req.TailLines, "max_bytes": &req.MaxBytes} {
+			if values, ok := query[key]; ok {
+				*dst, err = strconv.Atoi(values[0])
+				if err != nil || len(values) != 1 {
+					return RunOutputTailResponse{}, fmt.Errorf("%w: invalid %s", domain.ErrInvalidArgument, key)
+				}
+			}
+		}
+		if err := req.Validate(); err != nil {
+			return RunOutputTailResponse{}, err
+		}
+		return call(r.Context(), r.PathValue("runID"), req)
+	})
 }
 
 type fileResponseWriter struct {

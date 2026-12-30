@@ -57,15 +57,64 @@ type RunExitFile struct {
 }
 
 const (
-	specFile   = "spec.json"
-	stateFile  = "state.json"
-	exitFile   = "exit.json"
-	cancelFile = "cancel.requested"
-	drainFile  = "cancel.drain"
-	logFile    = "output.log"
+	specFile     = "spec.json"
+	stateFile    = "state.json"
+	exitFile     = "exit.json"
+	cancelFile   = "cancel.requested"
+	drainFile    = "cancel.drain"
+	deadlineFile = "cancel.deadline"
+	logFile      = "output.log"
 )
 
+// A failed directory barrier cannot roll back a visible name. In particular,
+// never retry a create-only exit publication after a successful link.
+type publishedSyncError struct {
+	path  string
+	cause error
+}
+
+func (e *publishedSyncError) Error() string {
+	return fmt.Sprintf("published %s but could not sync its directory: %v", e.path, e.cause)
+}
+func (e *publishedSyncError) Unwrap() error { return e.cause }
+func isPublished(err error) bool {
+	var e *publishedSyncError
+	return errors.As(err, &e)
+}
+
+var syncControlDir = func(path string) error {
+	return syncControlDirWith(path, (*os.File).Sync)
+}
+
+func syncControlDirWith(path string, syncDir func(*os.File) error) error {
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	// Some filesystems support file fsync but reject directory fsync.
+	// Do not suppress errors opening or closing the directory.
+	err = syncDir(dir)
+	if errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOTSUP) || errors.Is(err, errors.ErrUnsupported) {
+		err = nil
+	}
+	return errors.Join(err, dir.Close())
+}
+
+func syncPublished(path string) error {
+	var err error
+	for range 3 {
+		if err = syncControlDir(path); err == nil {
+			return nil
+		}
+	}
+	return &publishedSyncError{path, err}
+}
+
 func writeJSONAtomic(path string, value any) error {
+	return writeJSONWithLink(path, value, os.Link)
+}
+
+func writeJSONWithLink(path string, value any, link func(string, string) error) error {
 	file, err := os.CreateTemp(filepath.Dir(path), ".json-*")
 	if err != nil {
 		return err
@@ -74,16 +123,45 @@ func writeJSONAtomic(path string, value any) error {
 	if err := encodeAndClose(file, value); err != nil {
 		return err
 	}
-	return os.Rename(file.Name(), path)
+	// A recovering Worker may synthesize a launch failure, but must never
+	// replace a shim's exit if it won the race after the last read.
+	if filepath.Base(path) != exitFile {
+		if err := os.Rename(file.Name(), path); err != nil {
+			return err
+		}
+		return syncPublished(path)
+	}
+	err = link(file.Name(), path)
+	if err == nil {
+		return syncPublished(path)
+	}
+	if errors.Is(err, os.ErrExist) {
+		return err
+	}
+	if !errors.Is(err, syscall.EPERM) && !errors.Is(err, syscall.EOPNOTSUPP) &&
+		!errors.Is(err, syscall.ENOTSUP) && !errors.Is(err, syscall.EXDEV) && !errors.Is(err, syscall.ENOSYS) {
+		return err
+	}
+
+	// On filesystems without hard links, exclusive creation still fences
+	// competing publishers. Sync both the record and its directory entry.
+	if err := writeJSON(path, value); err != nil {
+		return err
+	}
+	return syncPublished(path)
 }
 
-// writeJSON creates a control file in a directory that no reader can see yet.
+// writeJSON creates a new control file without replacing an existing one.
 func writeJSON(path string, value any) error {
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
-	return encodeAndClose(file, value)
+	if err := encodeAndClose(file, value); err != nil {
+		// Do not let a partial record block the shim's next publication attempt.
+		return errors.Join(err, os.Remove(path))
+	}
+	return nil
 }
 
 func encodeAndClose(file *os.File, value any) error {
@@ -133,7 +211,7 @@ func readJSONIn(root *os.Root, name string, value any) error {
 		return fmt.Errorf("%w: control file %s exceeds %d bytes", domain.ErrInvalidArgument, name, maxControlFileBytes)
 	}
 	if err := json.Unmarshal(data, value); err != nil {
-		return fmt.Errorf("decode %s: %w", filepath.Join(root.Name(), name), err)
+		return fmt.Errorf("%w: decode %s: %w", domain.ErrInvalidArgument, filepath.Join(root.Name(), name), err)
 	}
 	return nil
 }
@@ -161,22 +239,37 @@ func (exit RunExitFile) status(cancelRequested bool) domain.RunStatus {
 }
 
 func finishRun(runDir string, state RunStateFile, exit RunExitFile) error {
+	// The shim still owns the inherited lease. Only retry publication of
+	// the immutable exit, never the workload or the cancellation decision.
+	return publishRunExit(runDir, state, exit, 5)
+}
+
+func publishRunExit(runDir string, state RunStateFile, exit RunExitFile, retries int) error {
 	cancelled, markerErr := cancelRequestedBefore(runDir, exit.EndedAt)
 	state.CancelRequested = state.CancelRequested || cancelled
 	state.Status = exit.status(state.CancelRequested)
 	state.StateSeq = 3
 	state.FailureReason = exit.FailureReason
-	if err := writeJSONAtomic(filepath.Join(runDir, exitFile), exit); err != nil {
-		return errors.Join(markerErr, err)
+	for delay := 50 * time.Millisecond; ; delay *= 2 {
+		err := writeJSONAtomic(filepath.Join(runDir, exitFile), exit)
+		if err == nil || isPublished(err) {
+			markerErr = errors.Join(markerErr, err)
+			break
+		}
+		if retries == 0 || errors.Is(err, os.ErrExist) {
+			return errors.Join(markerErr, err)
+		}
+		retries--
+		time.Sleep(delay)
 	}
 	return errors.Join(markerErr, writeJSONAtomic(filepath.Join(runDir, stateFile), state))
 }
 
 func RunShim(ctx context.Context, runDir string) error {
-	return runShim(ctx, runDir, 10*time.Second)
+	return runShim(ctx, runDir, 10*time.Second, nil)
 }
 
-func runShim(ctx context.Context, runDir string, grace time.Duration) error {
+func runShim(ctx context.Context, runDir string, grace time.Duration, observe func(string, int)) error {
 	var diskSpec RunDiskSpec
 	if err := readJSON(filepath.Join(runDir, specFile), &diskSpec); err != nil {
 		return err
@@ -208,6 +301,66 @@ func runShim(ctx context.Context, runDir string, grace time.Duration) error {
 		return fail(err)
 	}
 
+	cmd, stateErr := launchWorkload(ctx, runDir, log, &state, observe)
+	if cmd == nil {
+		state.PID, state.PGID = 0, 0
+		return fail(stateErr)
+	}
+	waitErr := cmd.Wait()
+	exit := RunExitFile{RunID: state.RunID, ExitCode: -1, EndedAt: time.Now().UTC()}
+	if cmd.ProcessState != nil {
+		status := cmd.ProcessState.Sys().(syscall.WaitStatus)
+		if status.Signaled() {
+			exit.TermSignal = signalName(status.Signal())
+		} else if status.Exited() {
+			exit.ExitCode = status.ExitStatus()
+		}
+	}
+	var exitErr *exec.ExitError
+	if waitErr != nil && !errors.As(waitErr, &exitErr) {
+		exit.FailureReason = waitErr.Error()
+	}
+	// EndedAt belongs to the leader. A cancellation during cleanup must
+	// not move the cutoff used by finishRun and exit-record recovery.
+	hostProcesses.drainGroup(runDir, state, grace)
+	return errors.Join(stateErr, finishRun(runDir, state, exit))
+}
+
+// The private argv[0] allows any binary embedding RunShim (including a
+// test binary) to re-exec itself without exposing a new CLI command. Do
+// not give the helper workload-supplied environment variables before the
+// gate opens. Even the dynamic loader must not run workload code early.
+const gateArg0 = "perilea-internal-gated-exec"
+
+func init() {
+	if len(os.Args) != 2 || os.Args[0] != gateArg0 {
+		return
+	}
+	gate := os.NewFile(3, "startup gate")
+	report := os.NewFile(4, "exec error")
+	syscall.CloseOnExec(4)
+	if err := execGated(os.Args[1], gate); err != nil {
+		_, _ = fmt.Fprint(report, err)
+	}
+	os.Exit(1)
+}
+
+func execGated(runDir string, gate *os.File) error {
+	// EOF without exactly one release byte means the shim died or aborted.
+	token, err := io.ReadAll(io.LimitReader(gate, 2))
+	if closeErr := gate.Close(); err != nil || closeErr != nil {
+		return errors.Join(err, closeErr)
+	}
+	if string(token) != "!" {
+		return errors.New("workload launch not authorized")
+	}
+	var diskSpec RunDiskSpec
+	if err := readJSON(filepath.Join(runDir, specFile), &diskSpec); err != nil {
+		return err
+	}
+	if len(diskSpec.Argv) == 0 {
+		return errors.New("missing workload argv")
+	}
 	env := diskSpec.Env
 	if len(env) == 0 {
 		env = mergeEnv(inheritedEnv(os.Environ()), diskSpec.EnvOverlay)
@@ -223,46 +376,108 @@ func runShim(ctx context.Context, runDir string, grace time.Duration) error {
 		}
 		program = lookPathIn(path, program)
 		if program == "" {
-			return fail(fmt.Errorf("exec: %q: %w", diskSpec.Argv[0], exec.ErrNotFound))
+			return fmt.Errorf("exec: %q: %w", diskSpec.Argv[0], exec.ErrNotFound)
 		}
 	}
-	cmd := exec.Command(program, diskSpec.Argv[1:]...)
-	cmd.Args[0] = diskSpec.Argv[0]
-	cmd.Dir, cmd.Env = diskSpec.WorkDir, env
+
+	if cancelled, err := cancelRequestedBefore(runDir, time.Time{}); err != nil {
+		return err
+	} else if cancelled {
+		return context.Canceled
+	}
+	if diskSpec.WorkDir != "" {
+		if err := os.Chdir(diskSpec.WorkDir); err != nil {
+			return err
+		}
+	}
+	// Match exec.Cmd's last-value-wins behavior for legacy environments.
+	env = (&exec.Cmd{Env: env}).Environ()
+	return &os.PathError{Op: "exec", Path: program, Err: syscall.Exec(program, diskSpec.Argv, env)}
+}
+
+// The helper owns its final PID and process group before authorization.
+// Its stdin is /dev/null. Neither the shim lease nor a pipe sits on the
+// workload's stdin/stdout/stderr. fd 4 closes atomically on successful exec.
+func launchWorkload(ctx context.Context, dir string, log *os.File, state *RunStateFile, observe func(string, int)) (*exec.Cmd, error) {
+	self, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	gate, release, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	defer gate.Close()
+	defer release.Close()
+	result, report, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	defer result.Close()
+	defer report.Close()
+	cmd := exec.Command(self, dir)
+	cmd.Args[0] = gateArg0
+	cmd.ExtraFiles = []*os.File{gate, report}
 	cmd.Stdout, cmd.Stderr = log, log
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
-		return fail(err)
+		return nil, err
 	}
+	gate.Close()
+	report.Close()
+	abort := func(err error) (*exec.Cmd, error) {
+		release.Close()
+		result.Close()
+		_ = cmd.Wait()
+		return nil, err
+	}
+	pid := cmd.Process.Pid
+	if observe != nil {
+		observe("spawned", pid)
+	}
+	pgid, err := syscall.Getpgid(pid)
+	if err != nil || pgid != pid {
+		return abort(fmt.Errorf("verify helper process group %d: got %d (%v)", pid, pgid, err))
+	}
+	sid, err := unix.Getsid(pid)
+	own, ownErr := unix.Getsid(0)
+	if err != nil || ownErr != nil || sid != own {
+		return abort(fmt.Errorf("verify helper session %d: got %d (%v)", own, sid, errors.Join(err, ownErr)))
+	}
+	state.PID, state.PGID = pid, pgid
+	state.Status, state.StateSeq = domain.RunStatusPreparing, 1
+	path := filepath.Join(dir, stateFile)
+	stateErr := writeJSONAtomic(path, *state)
+	if stateErr != nil && !isPublished(stateErr) {
+		return abort(stateErr)
+	}
+	if observe != nil {
+		observe("published", pid)
+	}
+	if err := ctx.Err(); err != nil {
+		return abort(err)
+	}
+	if cancelled, err := cancelRequestedBefore(dir, time.Time{}); err != nil {
+		return abort(err)
+	} else if cancelled {
+		return abort(context.Canceled)
+	}
+	if _, err := release.Write([]byte{'!'}); err != nil {
+		return abort(err)
+	}
+	release.Close()
+	if observe != nil {
+		observe("released", pid)
+	}
+	message, readErr := io.ReadAll(result)
+	if len(message) > 0 {
+		return abort(errors.New(string(message)))
+	}
+	// Once released, an ambiguous acknowledgement cannot authorize a
+	// launch failure or a kill. Keep supervising the published group.
 	started := time.Now().UTC()
-	state.Status, state.StateSeq = domain.RunStatusRunning, 2
-	state.PID, state.PGID, state.StartTime = cmd.Process.Pid, cmd.Process.Pid, &started
-	stateErr := writeJSONAtomic(filepath.Join(runDir, stateFile), state)
-	if stateErr != nil {
-		// Without a recorded PGID, the worker cannot supervise this workload.
-		stateErr = errors.Join(stateErr, signalGroup(state.PGID, syscall.SIGKILL))
-	}
-
-	waitErr := cmd.Wait()
-	exit := RunExitFile{RunID: state.RunID, ExitCode: -1, EndedAt: time.Now().UTC()}
-	if cmd.ProcessState != nil {
-		status := cmd.ProcessState.Sys().(syscall.WaitStatus)
-		if status.Signaled() {
-			exit.TermSignal = signalName(status.Signal())
-		} else if status.Exited() {
-			exit.ExitCode = status.ExitStatus()
-		}
-	}
-	var exitErr *exec.ExitError
-	if waitErr != nil && !errors.As(waitErr, &exitErr) {
-		exit.FailureReason = waitErr.Error()
-	} else if stateErr != nil {
-		exit.FailureReason = stateErr.Error()
-	}
-	// EndedAt belongs to the leader. A cancellation during cleanup must
-	// not move the cutoff used by finishRun and exit-record recovery.
-	hostProcesses.drainGroup(runDir, state, grace)
-	return errors.Join(stateErr, finishRun(runDir, state, exit))
+	state.Status, state.StateSeq, state.StartTime = domain.RunStatusRunning, 2, &started
+	return cmd, errors.Join(stateErr, readErr, writeJSONAtomic(path, *state))
 }
 
 const defaultCancelTimeout = 30 * time.Second
@@ -271,9 +486,18 @@ type cancelMarker struct {
 	DeadlineAt time.Time `json:"deadline_at"`
 }
 
+func markerDeadline(path string, info os.FileInfo) time.Time {
+	var marker cancelMarker
+	// Older Workers wrote empty markers. A crash can also interrupt a write.
+	if readJSON(path, &marker) != nil || marker.DeadlineAt.IsZero() {
+		return info.ModTime().Add(defaultCancelTimeout)
+	}
+	return marker.DeadlineAt
+}
+
 func cancelDeadline(dir string) (time.Time, error) {
 	var deadline time.Time
-	for _, name := range []string{cancelFile, drainFile} {
+	for _, name := range []string{cancelFile, drainFile, deadlineFile} {
 		path := filepath.Join(dir, name)
 		info, err := os.Lstat(path)
 		if errors.Is(err, os.ErrNotExist) {
@@ -282,13 +506,9 @@ func cancelDeadline(dir string) (time.Time, error) {
 		if err != nil {
 			return time.Time{}, err
 		}
-		var marker cancelMarker
-		// Older Workers wrote empty markers. A crash can also interrupt a write.
-		if readJSON(path, &marker) != nil || marker.DeadlineAt.IsZero() {
-			marker.DeadlineAt = info.ModTime().Add(defaultCancelTimeout)
-		}
-		if marker.DeadlineAt.After(deadline) {
-			deadline = marker.DeadlineAt
+		candidate := markerDeadline(path, info)
+		if deadline.IsZero() || candidate.Before(deadline) {
+			deadline = candidate
 		}
 	}
 	return deadline, nil
@@ -297,7 +517,7 @@ func cancelDeadline(dir string) (time.Time, error) {
 // The shim owns this session and has reaped the leader. Keep the run
 // lease on inspection errors and recheck membership before each signal.
 func (p processTable) drainGroup(dir string, state RunStateFile, grace time.Duration) {
-	var deadline time.Time
+	var deadline, earliest time.Time
 	delay := pollInterval / 2
 	for ; ; time.Sleep(delay) {
 		live, err := p.liveDescendants(state)
@@ -315,7 +535,8 @@ func (p processTable) drainGroup(dir string, state RunStateFile, grace time.Dura
 		if err != nil {
 			continue
 		}
-		if !cancel.IsZero() {
+		if !cancel.IsZero() && (earliest.IsZero() || cancel.Before(earliest)) {
+			earliest = cancel
 			deadline = cancel.Add(500 * time.Millisecond)
 		}
 		if time.Now().Before(deadline) {

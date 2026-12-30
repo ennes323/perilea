@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -29,6 +31,8 @@ func (c *hubCLI) backup() *cobra.Command {
 		Short: "Write a hot backup archive of the Hub ledger and code store",
 		Args:  cobra.NoArgs,
 		RunE: c.action(func(ctx context.Context, client *transport.HubClient, _ []string) (any, error) {
+			ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+			defer stop()
 			target := out
 			if target == "" {
 				target = fmt.Sprintf("perilea-backup-%s.tar.gz", time.Now().UTC().Format("20060102-150405"))
@@ -74,7 +78,7 @@ func writeBackupArchive(ctx context.Context, client backupWriter, target string)
 	hasher := sha256.New()
 	counter := &countingWriter{w: io.MultiWriter(file, hasher)}
 	err = client.BackupHub(ctx, counter)
-	if closeErr := errors.Join(err, file.Close()); closeErr != nil {
+	if closeErr := errors.Join(err, file.Close(), ctx.Err()); closeErr != nil {
 		return 0, "", closeErr
 	}
 	if err := os.Rename(tmpPath, target); err != nil {

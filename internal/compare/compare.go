@@ -15,105 +15,11 @@ import (
 	"github.com/ennes323/perilea/internal/domain"
 )
 
-type Options struct {
-	Experiment      string
-	PlanID          string
-	BaselineVariant string
-	StepName        string
-	AllRevisions    bool
-}
-
 var errNotCanonical = errors.New("cannot encode comparison as canonical JSON")
-
-// Aggregate summarizes the matrix runs supplied for one experiment.
-func Aggregate(variants []domain.Variant, runs []domain.Run, opts Options) (domain.CompareReport, error) {
-	report, succeeded, err := aggregateCore(variants, runs, opts)
-	if err != nil {
-		return domain.CompareReport{}, err
-	}
-	if report.EvidenceID, err = ComputeEvidenceID(report); err != nil {
-		return domain.CompareReport{}, errNotCanonical
-	}
-	report.Interpretation = buildInterpretation(report, succeeded, nil, nil)
-	return report, nil
-}
-
-// AggregateWithEvidence is Aggregate, EnrichInterpretation and BuildEvidence in
-// one pass. A nil plan gives the interpretation that Aggregate gives.
-func AggregateWithEvidence(variants []domain.Variant, runs []domain.Run, opts Options, plan *domain.PlanSpec, configs map[string]json.RawMessage) (domain.CompareReport, domain.CompareEvidence, error) {
-	report, succeeded, err := aggregateCore(variants, runs, opts)
-	if err != nil {
-		return domain.CompareReport{}, domain.CompareEvidence{}, err
-	}
-	evidence := BuildEvidence(report)
-	if evidence.EvidenceID == "" {
-		return domain.CompareReport{}, domain.CompareEvidence{}, errNotCanonical
-	}
-	report.EvidenceID = evidence.EvidenceID
-	report.Interpretation = buildInterpretation(report, succeeded, plan, configs)
-	return report, evidence, nil
-}
-
-// aggregateCore builds the report without its evidence ID and interpretation.
-// It also returns the succeeded runs that the rows count.
-func aggregateCore(variants []domain.Variant, runs []domain.Run, opts Options) (domain.CompareReport, []domain.Run, error) {
-	variantsByID := make(map[string]domain.Variant, len(variants))
-	variantsByName := make(map[string]domain.Variant, len(variants))
-	for _, variant := range variants {
-		variantsByID[variant.ID] = variant
-		variantsByName[variant.Name] = variant
-	}
-	if _, hasBaseline := variantsByName[opts.BaselineVariant]; opts.BaselineVariant != "" && !hasBaseline {
-		return domain.CompareReport{}, nil, fmt.Errorf("%w: baseline variant %q not found", domain.ErrNotFound, opts.BaselineVariant)
-	}
-	var observations []Observation
-	for _, run := range runs {
-		if !eligibleRun(run, opts.StepName) || run.VariantID == "" || run.VariantRevision == nil {
-			continue
-		}
-		variant, found := variantsByID[run.VariantID]
-		revision := *run.VariantRevision
-		if !found {
-			continue
-		}
-		if !opts.AllRevisions && revision != variant.Revision &&
-			!(opts.PlanID != "" && run.CodeTreeHash != "" && run.CodeTreeHash == variant.CodeTreeHash) {
-			continue
-		}
-		observations = append(observations, legacyObservation(run, variant, revision))
-	}
-	built := buildRows(observations, map[string]cohortRows{"": {}})
-	report := domain.CompareReport{
-		Experiment:      opts.Experiment,
-		PlanID:          opts.PlanID,
-		BaselineVariant: opts.BaselineVariant,
-		StepName:        opts.StepName,
-		AllRevisions:    opts.AllRevisions,
-		MetricNames:     built.metricNames,
-		Rows:            built.rows,
-		Warnings:        built.warnings,
-	}
-	if opts.BaselineVariant != "" {
-		base, _ := baselineSelector{variant: opts.BaselineVariant}.resolve(report.Rows)
-		applyBaseline(report.Rows, base)
-	}
-	// Finite metric values can still overflow a statistic, which JSON cannot hold.
-	if !finiteStats(report.Rows) {
-		return domain.CompareReport{}, nil, errNotCanonical
-	}
-	return report, built.succeeded, nil
-}
 
 // eligibleRun keeps matrix runs that no retry replaced, optionally of one step.
 func eligibleRun(run domain.Run, stepName string) bool {
 	return run.Scope == domain.RunScopeMatrix && run.SupersededBy == "" && (stepName == "" || run.StepName == stepName)
-}
-
-func legacyObservation(run domain.Run, variant domain.Variant, revision int) Observation {
-	return Observation{
-		StepName: run.StepName, MatrixVars: run.MatrixVars, VariantID: variant.ID, VariantName: variant.Name,
-		Revision: revision, LatestRevision: variant.Revision, SnapshotCommit: variant.SnapshotCommit, CodeTreeHash: variant.CodeTreeHash, Run: run,
-	}
 }
 
 // cohortRows is how one cohort splits its observations into rows and residual cells.
@@ -154,12 +60,18 @@ func buildRows(observations []Observation, cohorts map[string]cohortRows) builtR
 
 	var out builtRows
 	out.rows = make([]domain.CompareRow, 0, len(groups))
+	if len(groups) == 0 {
+		out.warnings = []domain.CompareDriftWarning{{Kind: "no_observations", Message: "No runs match the comparison."}}
+	}
 	metricNames := make(map[string]struct{})
 	type stepKey struct{ cohortID, stepName string }
 	cellsByStep := make(map[stepKey]map[string]struct{})
 	cellsByRow := make(map[rowKey]map[string]struct{}, len(groups))
 	seenRuns := make(map[string]bool)
-	for key, group := range groups {
+	// Sort the keys we already encoded during grouping, once for both report and evidence.
+	keys := slices.SortedFunc(maps.Keys(groups), compareRowKeys)
+	for _, key := range keys {
+		group := groups[key]
 		first := group[0]
 		cohort := cohorts[key.cohortID]
 		row := domain.CompareRow{
@@ -194,9 +106,12 @@ func buildRows(observations []Observation, cohorts map[string]cohortRows) builtR
 			if row.CodeTreeHash == "" {
 				row.CodeTreeHash = run.CodeTreeHash
 			}
-			residual, cell := domain.ResidualMatrixVars(obs.MatrixVars, cohort.groupBy)
+			residual := obs.MatrixVars
+			var cell string
 			if len(cohort.groupBy) == 0 {
-				residual, cell = obs.MatrixVars, cellKey(obs.MatrixVars)
+				cell = cellKey(residual)
+			} else {
+				residual, cell = domain.ResidualMatrixVars(residual, cohort.groupBy)
 			}
 			cells[cell] = struct{}{}
 			stepCells[cell] = struct{}{}
@@ -205,7 +120,7 @@ func buildRows(observations []Observation, cohorts map[string]cohortRows) builtR
 			seenRuns[run.ID] = true
 			if firstSeen {
 				for _, warning := range run.Warnings {
-					if warning != "" {
+					if warning != "" && !(run.Status == domain.RunStatusCancelled && strings.HasPrefix(warning, "shared_gpu:")) {
 						out.warnings = append(out.warnings, domain.CompareDriftWarning{
 							Kind: "run_warning", VariantName: row.VariantName, Message: warning, RunIDs: []string{run.ID},
 						})
@@ -227,10 +142,10 @@ func buildRows(observations []Observation, cohorts map[string]cohortRows) builtR
 					})
 					row.Metrics[name] = stat
 				}
-			case domain.RunStatusFailed, domain.RunStatusLost:
+			case domain.RunStatusFailed, domain.RunStatusLost, domain.RunStatusBlocked:
 				row.FailedCount++
 				row.FailedRunIDs = append(row.FailedRunIDs, run.ID)
-			case domain.RunStatusQueued, domain.RunStatusBlocked, domain.RunStatusAssigned,
+			case domain.RunStatusQueued, domain.RunStatusAssigned,
 				domain.RunStatusPreparing, domain.RunStatusRunning:
 				row.ActiveCount++
 				row.ActiveRunIDs = append(row.ActiveRunIDs, run.ID)
@@ -262,13 +177,12 @@ func buildRows(observations []Observation, cohorts map[string]cohortRows) builtR
 
 	out.metricNames = slices.AppendSeq(make([]string, 0, len(metricNames)), maps.Keys(metricNames))
 	slices.Sort(out.metricNames)
-	slices.SortFunc(out.rows, compareReportRows)
 	sortedCellsByStep := make(map[stepKey][]string, len(cellsByStep))
 	for step, cells := range cellsByStep {
 		sortedCellsByStep[step] = slices.Sorted(maps.Keys(cells))
 	}
-	for _, row := range out.rows {
-		cells := cellsByRow[reportRowKey(row)]
+	for i, row := range out.rows {
+		cells := cellsByRow[keys[i]]
 		sortedCells := sortedCellsByStep[stepKey{row.CohortID, row.StepName}]
 		if len(cells) == len(sortedCells) {
 			continue
@@ -290,22 +204,11 @@ func buildRows(observations []Observation, cohorts map[string]cohortRows) builtR
 	return out
 }
 
-func reportRowKey(row domain.CompareRow) rowKey {
-	return rowKey{cohortID: row.CohortID, armName: row.ArmName, groupKey: domain.CanonicalGroupValuesKey(row.GroupValues),
-		variantName: row.VariantName, revision: row.Revision, stepName: row.StepName, variantID: row.VariantID}
-}
-
-// compareRowIdentity orders rows by cohort, arm, group values, variant, newest revision, step, and variant ID.
-// With no cohort, arm, or group values it is the cmp:v1 row order.
-func compareRowIdentity(cohortA, armA, groupA, nameA string, revA int, stepA, idA string,
-	cohortB, armB, groupB, nameB string, revB int, stepB, idB string) int {
-	return cmp.Or(cmp.Compare(cohortA, cohortB), cmp.Compare(armA, armB), cmp.Compare(groupA, groupB),
-		cmp.Compare(nameA, nameB), cmp.Compare(revB, revA), cmp.Compare(stepA, stepB), cmp.Compare(idA, idB))
-}
-
-func compareReportRows(a, b domain.CompareRow) int {
-	return compareRowIdentity(a.CohortID, a.ArmName, domain.CanonicalGroupValuesKey(a.GroupValues), a.VariantName, a.Revision, a.StepName, a.VariantID,
-		b.CohortID, b.ArmName, domain.CanonicalGroupValuesKey(b.GroupValues), b.VariantName, b.Revision, b.StepName, b.VariantID)
+// With no cohort, arm, or group values this is the cmp:v1 row order.
+func compareRowKeys(a, b rowKey) int {
+	return cmp.Or(cmp.Compare(a.cohortID, b.cohortID), cmp.Compare(a.armName, b.armName),
+		cmp.Compare(a.groupKey, b.groupKey), cmp.Compare(a.variantName, b.variantName),
+		cmp.Compare(b.revision, a.revision), cmp.Compare(a.stepName, b.stepName), cmp.Compare(a.variantID, b.variantID))
 }
 
 // rowLabel names a row in messages; a cmp:v1 row reads variant@rN.
@@ -477,6 +380,27 @@ func summarizeNumbers(values []float64) (mean, std, low, high float64) {
 			sumSq += diff * diff
 		}
 		std = math.Sqrt(sumSq / float64(len(values)-1))
+		// Keep ordinary results byte-stable. Retry only overflowing intermediates
+		// in units of the largest magnitude, then restore the original units.
+		if !isFiniteFloat(mean) || !isFiniteFloat(std) {
+			scale := max(math.Abs(low), math.Abs(high))
+			if !isFiniteFloat(scale) || scale == 0 {
+				return
+			}
+			var scaledMean, scaledSq float64
+			for _, value := range values {
+				scaledMean += value / scale
+			}
+			scaledMean /= float64(len(values))
+			for _, value := range values {
+				diff := value/scale - scaledMean
+				scaledSq += diff * diff
+			}
+			if !isFiniteFloat(mean) {
+				mean = scaledMean * scale
+			}
+			std = math.Sqrt(scaledSq/float64(len(values)-1)) * scale
+		}
 	}
 	return
 }

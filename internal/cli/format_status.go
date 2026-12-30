@@ -2,12 +2,22 @@ package cli
 
 import (
 	"cmp"
+	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
 
 	"github.com/ennes323/perilea/internal/domain"
 )
+
+func writeMaxRetries(out io.Writer, plan domain.Plan) {
+	var spec *struct {
+		Scheduling domain.PlanSchedulingSpec `json:"scheduling"`
+	}
+	if json.Unmarshal(plan.Spec, &spec) == nil && spec != nil {
+		fmt.Fprintf(out, "max_retries: %d\n", spec.Scheduling.MaxRetries)
+	}
+}
 
 func writeSlots(out io.Writer, slots []domain.PlanSlot) {
 	for _, slot := range slots {
@@ -53,14 +63,17 @@ func writeStatus(out io.Writer, report domain.StatusSummary) {
 			fmt.Fprintf(out, "  Run health: %s\n", flag)
 		}
 	}
-	if report.PlanDetail != nil && len(report.Plans) == 0 {
-		fmt.Fprintf(out, "Plan %s: %s\n", report.PlanDetail.ID, report.PlanDetail.Status)
+	if plan := report.PlanDetail; plan != nil {
+		if len(report.Plans) == 0 {
+			fmt.Fprintf(out, "Plan %s: %s\n", plan.ID, plan.Status)
+		}
+		writeMaxRetries(out, *plan)
 	}
 	writeSlots(out, report.PlanSlots)
 	if run := report.Run; run != nil {
 		fmt.Fprintf(out, "Run %s: %s", run.ID, run.Status)
 		switch run.Status {
-		case domain.RunStatusFailed, domain.RunStatusCancelled, domain.RunStatusLost:
+		case domain.RunStatusFailed, domain.RunStatusCancelled, domain.RunStatusLost, domain.RunStatusBlocked:
 			if run.ExitCode != nil {
 				fmt.Fprintf(out, " exit=%d", *run.ExitCode)
 			}

@@ -15,6 +15,73 @@ import (
 	"github.com/ennes323/perilea/internal/transport"
 )
 
+type conclusionComparison struct {
+	ref     transport.EvidenceRef
+	request transport.CompareRequest
+}
+
+// Prepare the ordered targets without loading mutable ledger state. A single
+// comparison retains the legacy experiment/variant-only replay identity.
+func conclusionComparisons(req transport.ConcludeRequest, planID string) ([]conclusionComparison, string, error) {
+	if len(req.MoreEvidence) >= domain.MaxConclusionEvidence || len(req.MoreEvidence) > 0 && strings.TrimSpace(req.EvidenceID) == "" {
+		return nil, "", fmt.Errorf("%w: more_evidence requires a primary evidence_id and at most 8 total evidences", domain.ErrInvalidArgument)
+	}
+	refs := append([]transport.EvidenceRef{{CompareQuery: req.CompareQuery, EvidenceID: req.EvidenceID}}, req.MoreEvidence...)
+	bindings := make([]conclusionComparison, len(refs))
+	evidenceIDs := make([]string, len(refs))
+	seen := make(map[string]bool)
+	for i := range refs {
+		ref := refs[i]
+		if i > 0 {
+			if _, err := ref.ResolveQuery(); err != nil {
+				return nil, "", err
+			}
+			refs[i] = ref
+		}
+		if i > 0 && (ref.CompareQuery == nil || strings.TrimSpace(ref.EvidenceID) == "" || seen[ref.EvidenceID]) {
+			return nil, "", fmt.Errorf("%w: more_evidence requires compare_query and distinct evidence_id values", domain.ErrInvalidArgument)
+		}
+		seen[ref.EvidenceID] = true
+		evidenceIDs[i] = ref.EvidenceID
+		cr := transport.CompareRequest{ExperimentName: req.ExperimentName}
+		if q := ref.CompareQuery; q != nil {
+			if q.BaselineVariant != "" && q.BaselineArm != "" && q.BaselineVariant != q.BaselineArm {
+				return nil, "", fmt.Errorf("%w: compare_query baseline_variant %q and baseline_arm %q differ", domain.ErrInvalidArgument, q.BaselineVariant, q.BaselineArm)
+			}
+			cr.PlanID, cr.BaselineVariant, cr.StepName = q.PlanID, cmp.Or(q.BaselineVariant, q.BaselineArm), q.StepName
+			cr.AllRevisions, cr.GroupBy, cr.BaselineValue, cr.IncludeArchived = q.AllRevisions, q.GroupBy, q.BaselineValue, q.IncludeArchived
+		}
+		if strings.HasPrefix(ref.EvidenceID, evidenceV1Prefix) && (len(cr.GroupBy) > 0 || len(cr.BaselineValue) > 0) {
+			return nil, "", fmt.Errorf("%w: cmp:v1 evidence_id cannot bind a group_by or baseline_value comparison", domain.ErrInvalidArgument)
+		}
+		bindings[i] = conclusionComparison{ref, cr}
+	}
+	var digest string
+	if req.ClientRequestID != "" && len(req.MoreEvidence) > 0 {
+		var err error
+		digest, err = domain.CanonicalDigest([]any{planID, evidenceIDs})
+		if err != nil {
+			return nil, "", fmt.Errorf("%w: invalid evidence query: %v", domain.ErrInvalidArgument, err)
+		}
+	}
+
+	return bindings, digest, nil
+}
+
+// freezeSecondaryVerification strips raw observed_config maps from secondary cmp:v1
+// design verification snapshots, matching cmp:v2 normalization and avoiding 8 MiB bloat.
+func freezeSecondaryVerification(v *domain.PlanDesignVerification) *domain.PlanDesignVerification {
+	if v == nil {
+		return nil
+	}
+	out := *v
+	out.Observations = slices.Clone(v.Observations)
+	for i := range out.Observations {
+		out.Observations[i].ObservedConfig = nil
+	}
+	return &out
+}
+
 func (h *Hub) Conclude(ctx context.Context, req transport.ConcludeRequest) (transport.ConcludeResponse, error) {
 	var result transport.ConcludeResponse
 	hasJudgment := req.Decision != "" || req.Rationale != "" || len(req.Limitations) > 0 || len(req.NextQuestions) > 0 || req.EvidenceID != "" ||
@@ -50,18 +117,9 @@ func (h *Hub) Conclude(ctx context.Context, req transport.ConcludeRequest) (tran
 		}
 		planID = req.CompareQuery.PlanID
 	}
-	compareReq := transport.CompareRequest{ExperimentName: req.ExperimentName}
-	if q := req.CompareQuery; q != nil {
-		if q.BaselineVariant != "" && q.BaselineArm != "" && q.BaselineVariant != q.BaselineArm {
-			return result, fmt.Errorf("%w: compare_query baseline_variant %q and baseline_arm %q differ", domain.ErrInvalidArgument, q.BaselineVariant, q.BaselineArm)
-		}
-		// A frozen Named Arm query names its baseline as baseline_arm.
-		compareReq.PlanID, compareReq.BaselineVariant, compareReq.StepName = q.PlanID, cmp.Or(q.BaselineVariant, q.BaselineArm), q.StepName
-		compareReq.AllRevisions, compareReq.GroupBy, compareReq.BaselineValue = q.AllRevisions, q.GroupBy, q.BaselineValue
-		compareReq.IncludeArchived = q.IncludeArchived
-	}
-	if strings.HasPrefix(req.EvidenceID, evidenceV1Prefix) && (len(compareReq.GroupBy) > 0 || len(compareReq.BaselineValue) > 0) {
-		return result, fmt.Errorf("%w: cmp:v1 evidence_id cannot bind a group_by or baseline_value comparison", domain.ErrInvalidArgument)
+	bindings, digest, err := conclusionComparisons(req, planID)
+	if err != nil {
+		return result, err
 	}
 
 	h.lifecycleMu.RLock()
@@ -70,28 +128,43 @@ func (h *Hub) Conclude(ctx context.Context, req transport.ConcludeRequest) (tran
 	if err != nil {
 		return result, err
 	}
-	// A replay returns the recorded judgment even under the names it was first sent with.
-	replay := false
+	// Resolve the target before any mutable plan, evidence or predecessor
+	// lookups. The Store repeats the request ID check for concurrent writers.
 	if req.ClientRequestID != "" {
-		records, err := h.store.ListConclusions(ctx, exp.ID, "")
+		rec, found, err := h.store.FindConclusionByClientRequestID(ctx, exp.ID, req.ClientRequestID)
 		if err != nil {
 			return result, err
 		}
-		replay = slices.ContainsFunc(records, func(r domain.ConclusionRecord) bool { return r.ClientRequestID == req.ClientRequestID })
-	}
-	if !replay {
-		if err := refuseOldName("experiment", req.ExperimentName, exp.DisplayName()); err != nil {
-			return result, err
+		if found {
+			var target *domain.Variant
+			if req.VariantName != "" {
+				v, err := h.store.GetVariantByName(ctx, exp.ID, req.VariantName)
+				if err != nil && !errors.Is(err, domain.ErrNotFound) {
+					return result, err
+				}
+				if err == nil {
+					target = &v
+				}
+			}
+			if rec.EvidenceRequestDigest == digest && rec.ExperimentID == exp.ID && ((req.VariantName == "" && rec.VariantID == "") || (target != nil && target.ID == rec.VariantID)) {
+				return transport.ConcludeResponse{Experiment: &exp, Variant: target, Record: &rec, Existed: true}, nil
+			}
+			return result, fmt.Errorf("%w: client_request_id %q already recorded for a different target; use a unique ID that includes the target, such as <exp>-<var>-<id>", domain.ErrConflict, req.ClientRequestID)
 		}
+	}
+	if err := refuseOldName("experiment", req.ExperimentName, exp.DisplayName()); err != nil {
+		return result, err
 	}
 	// The query may name the experiment by any of its names. It stores the initial name.
-	if q := req.CompareQuery; q != nil && q.Experiment != "" {
-		named, err := h.store.GetExperimentByName(ctx, q.Experiment)
-		if errors.Is(err, domain.ErrNotFound) || (err == nil && named.ID != exp.ID) {
-			return result, fmt.Errorf("%w: compare_query experiment %q is not experiment %q", domain.ErrInvalidArgument, q.Experiment, exp.DisplayName())
-		}
-		if err != nil {
-			return result, err
+	for _, binding := range bindings {
+		if q := binding.ref.CompareQuery; q != nil && q.Experiment != "" {
+			named, err := h.store.GetExperimentByName(ctx, q.Experiment)
+			if errors.Is(err, domain.ErrNotFound) || (err == nil && named.ID != exp.ID) {
+				return result, fmt.Errorf("%w: compare_query experiment %q is not experiment %q", domain.ErrInvalidArgument, q.Experiment, exp.DisplayName())
+			}
+			if err != nil {
+				return result, err
+			}
 		}
 	}
 	var variantID, variantName string
@@ -102,7 +175,7 @@ func (h *Hub) Conclude(ctx context.Context, req transport.ConcludeRequest) (tran
 				return result, armErr
 			}
 		}
-		if err == nil && !replay {
+		if err == nil {
 			err = refuseOldName("variant", req.VariantName, variant.DisplayName())
 		}
 		if err != nil {
@@ -110,10 +183,16 @@ func (h *Hub) Conclude(ctx context.Context, req transport.ConcludeRequest) (tran
 		}
 		variantID, variantName = variant.ID, variant.Name
 		if planID != "" {
-			if p, err := h.store.GetPlanByID(ctx, planID); err == nil {
-				if saved, err := decodeSavedPlanSpec(p); err == nil && saved.PlanSpec.HasArms() {
-					return result, fmt.Errorf("%w: Named Arm conclusions for plan %s cannot target variant %q; record at experiment scope with --plan and --evidence-id", domain.ErrInvalidArgument, planID, req.VariantName)
-				}
+			p, err := h.store.GetPlanByID(ctx, planID)
+			if err != nil {
+				return result, err
+			}
+			saved, err := decodeSavedPlanSpec(p)
+			if err != nil {
+				return result, err
+			}
+			if saved.PlanSpec.HasArms() {
+				return result, fmt.Errorf("%w: Named Arm conclusions for plan %s cannot target variant %q; record at experiment scope with --plan and --evidence-id", domain.ErrInvalidArgument, planID, req.VariantName)
 			}
 		}
 	}
@@ -125,16 +204,17 @@ func (h *Hub) Conclude(ctx context.Context, req transport.ConcludeRequest) (tran
 	var record *domain.ConclusionRecord
 	if shouldRecord {
 		record = &domain.ConclusionRecord{
-			ClientRequestID: req.ClientRequestID,
-			ExperimentID:    exp.ID,
-			ExperimentName:  exp.Name,
-			VariantID:       variantID,
-			VariantName:     variantName,
-			Decision:        req.Decision,
-			Rationale:       req.Rationale,
-			Limitations:     slices.Clone(req.Limitations),
-			NextQuestions:   slices.Clone(req.NextQuestions),
-			EvidenceStatus:  domain.EvidenceStatusUnrecorded,
+			ClientRequestID:       req.ClientRequestID,
+			EvidenceRequestDigest: digest,
+			ExperimentID:          exp.ID,
+			ExperimentName:        exp.Name,
+			VariantID:             variantID,
+			VariantName:           variantName,
+			Decision:              req.Decision,
+			Rationale:             req.Rationale,
+			Limitations:           slices.Clone(req.Limitations),
+			NextQuestions:         slices.Clone(req.NextQuestions),
+			EvidenceStatus:        domain.EvidenceStatusUnrecorded,
 		}
 		if req.Note != nil {
 			record.Note = *req.Note
@@ -146,42 +226,93 @@ func (h *Hub) Conclude(ctx context.Context, req transport.ConcludeRequest) (tran
 			record.EvidenceStatus = domain.EvidenceStatusRecorded
 			record.EvidenceID = req.EvidenceID
 		}
-		if err := h.linkJudgmentTransition(ctx, exp.ID, variantID, req, record); err != nil {
-			return result, err
+		// Leave implicit predecessors empty for resolution inside RecordConclusion.
+		record.SupersedesJudgmentID, record.Transition, record.TransitionReason = req.SupersedesJudgmentID, req.Transition, req.TransitionReason
+		if record.SupersedesJudgmentID != "" && record.Transition == "" {
+			record.Transition = domain.JudgmentTransitionRevised
 		}
 		record.PlanID = planID
 		// The comparison of a plan-scoped evidence query verifies the plan design inside the transaction.
-		if planID != "" && (req.EvidenceID == "" || compareReq.PlanID != planID) {
+		if planID != "" && (req.EvidenceID == "" || bindings[0].request.PlanID != planID) {
 			if record.DesignVerificationStatus, err = h.judgmentPlanDesignStatus(ctx, exp, planID); err != nil {
 				return result, err
 			}
 		}
 	}
 
+	research := h.research()
 	var beforeCommit func(*store.Tx) error
 	if req.EvidenceID != "" {
+		if slices.ContainsFunc(bindings, func(b conclusionComparison) bool { return b.request.PlanID != "" }) {
+			research.inputs = &conclusionInputs{}
+		}
 		beforeCommit = func(tx *store.Tx) error {
-			out, err := h.research().buildComparison(ctx, tx, exp, compareReq, true)
+			// RecordConclusion has already verified both target IDs, replay and
+			// lineage. Recheck writable names and use this snapshot's experiment config.
+			currentExp, err := tx.GetExperimentByID(ctx, exp.ID)
 			if err != nil {
 				return err
 			}
-			current := *out.Evidence
-			if req.VariantName != "" && current.Query.Mode == "arms" {
-				return fmt.Errorf("%w: Named Arm evidence cannot be bound to variant %q; record at experiment scope with --plan and --evidence-id", domain.ErrInvalidArgument, req.VariantName)
+			if err := refuseOldName("experiment", req.ExperimentName, currentExp.DisplayName()); err != nil {
+				return err
 			}
-			if current.EvidenceID != req.EvidenceID {
-				return h.staleEvidenceError(ctx, exp.ID, req.EvidenceID, current)
+			if variantID != "" {
+				v, err := tx.GetVariantByName(ctx, exp.ID, req.VariantName)
+				if err != nil {
+					return err
+				}
+				if v.ID != variantID {
+					return fmt.Errorf("%w: variant target changed", domain.ErrConflict)
+				}
+				if err := refuseOldName("variant", req.VariantName, v.DisplayName()); err != nil {
+					return err
+				}
 			}
-			record.Evidence = &current
-			record.Interpretation = out.Report.Interpretation
-			if out.DesignVerification != nil {
-				record.DesignVerificationStatus = out.DesignVerification.Status
+			// Each input-discovery retry starts from an empty set of snapshots.
+			more := make([]domain.CompareEvidence, 0, len(req.MoreEvidence))
+			for i, binding := range bindings {
+				ref := binding.ref
+				out, err := research.buildComparison(ctx, tx, currentExp, binding.request, true, nil)
+				if err != nil {
+					return err
+				}
+				if out.Evidence == nil {
+					return fmt.Errorf("%w: stale evidence_id %s: no observations match the comparison", domain.ErrConflict, ref.EvidenceID)
+				}
+				current := *out.Evidence
+				if req.VariantName != "" && current.Query.Mode == "arms" {
+					return fmt.Errorf("%w: Named Arm evidence cannot be bound to variant %q; record at experiment scope with --plan and --evidence-id", domain.ErrInvalidArgument, req.VariantName)
+				}
+				if current.EvidenceID != ref.EvidenceID {
+					return h.staleEvidenceError(ctx, exp.ID, ref.EvidenceID, current)
+				}
+				if q := ref.CompareQuery; q != nil && (q.Mode != "" && q.Mode != current.Query.Mode || q.BaselineArm != "" && current.Query.Mode != "arms") {
+					return fmt.Errorf("%w: compare_query does not match the comparison mode", domain.ErrInvalidArgument)
+				}
+				if i > 0 {
+					if current.Interpretation == nil {
+						current.Interpretation = out.Report.Interpretation
+					}
+					if current.DesignVerification == nil {
+						current.DesignVerification = freezeSecondaryVerification(out.DesignVerification)
+					}
+					more = append(more, current)
+					continue
+				}
+				record.Evidence = &current
+				record.Interpretation = out.Report.Interpretation
+				if out.DesignVerification != nil {
+					record.DesignVerificationStatus = out.DesignVerification.Status
+				}
+			}
+			if len(more) > 0 {
+				record.MoreEvidence = more
 			}
 			return nil
 		}
 	}
 
-	saved, err := h.store.RecordConclusion(ctx, store.RecordConclusionParams{
+	params := store.RecordConclusionParams{
 		ExperimentID: exp.ID,
 		VariantID:    variantID,
 		Note:         req.Note,
@@ -193,7 +324,21 @@ func (h *Hub) Conclude(ctx context.Context, req transport.ConcludeRequest) (tran
 			return err == nil && info.Mode().IsRegular() && info.Size() == size
 		},
 		BeforeCommit: beforeCommit,
-	})
+	}
+	// Discover inputs using the same comparison pipeline. A missing input
+	// aborts before any writes. Release SQLite for I/O and restart from
+	// RecordConclusion so a concurrent replay or new predecessor wins.
+	var saved store.RecordConclusionResult
+	for {
+		saved, err = h.store.RecordConclusion(ctx, params)
+		if err != errConclusionInputs {
+			break
+		}
+		if ctx.Err() != nil {
+			return result, ctx.Err()
+		}
+		research.inputs.load(ctx, research)
+	}
 	if err != nil {
 		return result, err
 	}
@@ -213,50 +358,6 @@ func (h *Hub) Conclude(ctx context.Context, req transport.ConcludeRequest) (tran
 	}, nil
 }
 
-// linkJudgmentTransition sets the predecessor and transition of record from req.
-// A non-initial transition without an explicit predecessor links the latest judgment of the same target.
-func (h *Hub) linkJudgmentTransition(ctx context.Context, experimentID, variantID string, req transport.ConcludeRequest, record *domain.ConclusionRecord) error {
-	record.SupersedesJudgmentID = req.SupersedesJudgmentID
-	record.Transition = req.Transition
-	record.TransitionReason = req.TransitionReason
-	switch {
-	case record.SupersedesJudgmentID != "" && record.Transition == "":
-		record.Transition = domain.JudgmentTransitionRevised
-	case record.SupersedesJudgmentID == "" && record.Transition != "" && record.Transition != domain.JudgmentTransitionInitial:
-		latestID, err := h.store.GetLatestConclusionID(ctx, experimentID, variantID)
-		if err != nil {
-			return err
-		}
-		if variantID != "" {
-			record.SupersedesJudgmentID = latestID
-		} else if latestID != "" {
-			// GetLatestConclusionID with empty variantID spans all records; confirm target match.
-			rec, found, err := h.store.FindConclusionByID(ctx, experimentID, latestID)
-			if err != nil {
-				return err
-			}
-			if found && rec.VariantID == "" {
-				record.SupersedesJudgmentID = latestID
-			} else {
-				records, err := h.store.ListConclusions(ctx, experimentID, "")
-				if err != nil {
-					return err
-				}
-				for i := len(records) - 1; i >= 0; i-- {
-					if records[i].VariantID == "" {
-						record.SupersedesJudgmentID = records[i].ID
-						break
-					}
-				}
-			}
-		}
-		if record.SupersedesJudgmentID == "" {
-			return fmt.Errorf("%w: transition %q requires an earlier judgment of the same target", domain.ErrInvalidArgument, record.Transition)
-		}
-	}
-	return nil
-}
-
 // judgmentPlanDesignStatus checks that planID belongs to exp and returns its current observed design status.
 func (h *Hub) judgmentPlanDesignStatus(ctx context.Context, exp domain.Experiment, planID string) (domain.DesignVerificationStatus, error) {
 	plan, err := h.store.GetPlanByID(ctx, planID)
@@ -267,14 +368,17 @@ func (h *Hub) judgmentPlanDesignStatus(ctx context.Context, exp domain.Experimen
 		return "", fmt.Errorf("%w: plan %q does not belong to experiment %q", domain.ErrInvalidArgument, planID, exp.DisplayName())
 	}
 	saved, err := decodeSavedPlanSpec(plan)
+	if saved.Scratch {
+		return "", fmt.Errorf("%w: scratch plan %s cannot be linked to a judgment", domain.ErrPrecondition, planID)
+	}
 	if err != nil || saved.PlanSpec.Research == nil {
 		return "", err
 	}
-	runs, err := h.research().planRuns(ctx, planID, nil)
+	runs, err := h.research().planRuns(ctx, planID, saved, nil)
 	if err != nil {
 		return "", err
 	}
-	verification, err := h.research().verifyPlanObservedWithSpec(ctx, plan, saved, runs, researchNeedsConfigs(saved.PlanSpec.Research), nil, nil)
+	verification, err := h.research().verifyPlanObservedWithSpec(ctx, plan, saved, runs, researchNeedsConfigs(saved.PlanSpec.Research), nil)
 	if err != nil || verification == nil {
 		return "", err
 	}
@@ -291,6 +395,9 @@ func (h *Hub) rejectArmTarget(ctx context.Context, exp domain.Experiment, name s
 		saved, err := decodeSavedPlanSpec(plan)
 		if err != nil {
 			return err
+		}
+		if saved.Scratch {
+			continue
 		}
 		if _, ok := armByName(saved.PlanSpec, name); ok {
 			return fmt.Errorf("%w: %q is a Named Arm of plan %s, not a Variant; arms are plan-scoped, so record the conclusion on experiment %q with --plan and --evidence-id",
@@ -335,6 +442,10 @@ func (h *Hub) staleEvidenceError(ctx context.Context, experimentID, expectedID s
 		for i := range ev.Rows {
 			ev.Rows[i].VariantName = display(ev.Rows[i].VariantName)
 		}
+		ev.Warnings = slices.Clone(ev.Warnings)
+		for i := range ev.Warnings {
+			ev.Warnings[i].VariantName = display(ev.Warnings[i].VariantName)
+		}
 		return ev
 	}
 	if expected, ok := h.research().lookupEvidence(ctx, experimentID, expectedID); ok {
@@ -366,4 +477,41 @@ func (h *Hub) staleEvidenceError(ctx context.Context, experimentID, expectedID s
 	}
 	return fmt.Errorf("%w: compare evidence changed (expected %s, current %s); current comparison has %s; re-run compare before concluding",
 		domain.ErrConflict, expectedID, current.EvidenceID, summary)
+}
+
+// A single request can reuse files of immutable successful runs and diffs
+// of immutable commit pairs. Never reuse ledger rows across transactions.
+var errConclusionInputs = errors.New("conclusion needs external inputs")
+
+type conclusionInputs struct {
+	configs  map[string]runConfig
+	failures map[string]error
+	pending  []string
+	stats    briefCache
+	diff     diffStatKey
+}
+
+func (in *conclusionInputs) load(ctx context.Context, s *researchService) {
+	if in.configs == nil {
+		in.configs = make(map[string]runConfig)
+	}
+	for _, id := range in.pending {
+		if _, ok := in.configs[id]; ok {
+			continue
+		}
+		cfg, err := s.readRunConfig(id)
+		if err != nil {
+			if in.failures == nil {
+				in.failures = make(map[string]error)
+			}
+			in.failures[id] = err
+			break
+		}
+		in.configs[id] = cfg
+	}
+	in.pending = nil
+	if key := in.diff; key.fromCommit != "" {
+		s.briefDiffStat(ctx, key.fromCommit, key.toCommit, &in.stats)
+		in.diff = diffStatKey{}
+	}
 }

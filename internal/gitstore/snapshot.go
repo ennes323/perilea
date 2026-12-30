@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/ennes323/perilea/internal/domain"
 )
 
@@ -64,17 +66,7 @@ func (s *Store) SnapshotWorktree(ctx context.Context, opts domain.SnapshotOption
 	precheckWG.Add(2)
 	go func() {
 		defer precheckWG.Done()
-		cmd := sourceCommand(ctx, repo,
-			"-c", "core.filemode=true",
-			"-c", "core.symlinks=true",
-			"-c", "core.autocrlf=false",
-			"-c", "core.trustctime=true",
-			"-c", "core.checkStat=default",
-			"-c", "core.attributesFile="+os.DevNull,
-			"status", "--porcelain=v2", "--branch", "--no-renames", "--untracked-files=all", "-z",
-		)
-		cmd.Env = append(cmd.Env, "GIT_ATTR_NOSYSTEM=1")
-		optStatusOut, optStatusErr = runGit(cmd, nil)
+		optStatusOut, optStatusErr = snapshotStatus(ctx, repo, true)
 	}()
 	go func() {
 		defer precheckWG.Done()
@@ -86,6 +78,12 @@ func (s *Store) SnapshotWorktree(ctx context.Context, opts domain.SnapshotOption
 		return result, eligErr
 	}
 
+	// A configured filter is harmless only for the exact clean index we
+	// checked. Changed paths may have additional attributes or filters.
+	if elig.canUseDelta && elig.filterIndex != nil {
+		status, err := parsePorcelainV2Status(optStatusOut)
+		elig.canUseDelta = optStatusErr == nil && err == nil && !status.dirty && status.sourceCommit != "" && !status.forceFallback
+	}
 	canUseDelta := elig.canUseDelta
 	var statusOut []byte
 	if canUseDelta {
@@ -95,9 +93,7 @@ func (s *Store) SnapshotWorktree(ctx context.Context, opts domain.SnapshotOption
 		statusOut = optStatusOut
 	} else {
 		// Match the temporary index even if the source ignores mode changes.
-		statusOut, err = runGit(sourceCommand(ctx, repo,
-			"-c", "core.filemode=true", "status", "--porcelain=v2", "--branch", "--no-renames", "--untracked-files=all", "-z",
-		), nil)
+		statusOut, err = snapshotStatus(ctx, repo, false)
 		if err != nil {
 			return result, err
 		}
@@ -133,14 +129,51 @@ func (s *Store) SnapshotWorktree(ctx context.Context, opts domain.SnapshotOption
 		if nestedErr != nil {
 			return result, nestedErr
 		}
+		var versions map[string]snapshotFileVersion
+		if elig.filterIndex != nil {
+			versions = make(map[string]snapshotFileVersion, len(elig.tracked))
+			for path := range elig.tracked {
+				if err := ctx.Err(); err != nil {
+					return result, err
+				}
+				version, err := snapshotVersion(repo, path)
+				if err != nil {
+					return result, err
+				}
+				versions[path] = version
+			}
+		}
 		tree, sourceTree, err = s.snapshotWorktreeDelta(ctx, repo, opts, sourceCommit, elig, parsedStatus)
 		if err != nil {
 			return result, err
+		}
+		if versions != nil {
+			if err := verifyFilterSnapshot(ctx, repo, gitCommonDir, versions, elig.filterIndex, statusOut); err != nil {
+				return result, err
+			}
 		}
 	} else {
 		tree, sourceTree, err = s.snapshotWorktreeFull(ctx, repo, opts, sourceCommit, elig.tracked, nestedErr)
 		if err != nil {
 			return result, err
+		}
+		// Recheck the source identity and visible changes as well as the
+		// individual files. A clean filtered checkout can differ from HEAD.
+		current, err := snapshotStatus(ctx, repo, elig.canUseDelta)
+		if err != nil {
+			return result, err
+		}
+		if !bytes.Equal(statusOut, current) {
+			return result, &domain.SnapshotGuardError{Detail: "source status changed during snapshot; retry"}
+		}
+		if !parsedStatus.dirty && !elig.canUseDelta {
+			hidden, err := hiddenTrackedEdits(ctx, repo)
+			if err != nil {
+				return result, err
+			}
+			if hidden {
+				return result, &domain.SnapshotGuardError{Detail: "hidden tracked files changed during snapshot; retry"}
+			}
 		}
 	}
 
@@ -194,7 +227,27 @@ func (s *Store) SnapshotWorktree(ctx context.Context, opts domain.SnapshotOption
 	}, nil
 }
 
+func snapshotStatus(ctx context.Context, repo string, optimized bool) ([]byte, error) {
+	if !optimized {
+		return runGit(sourceCommand(ctx, repo,
+			"-c", "core.filemode=true", "status", "--porcelain=v2", "--branch", "--no-renames", "--untracked-files=all", "-z",
+		), nil)
+	}
+	cmd := sourceCommand(ctx, repo,
+		"-c", "core.filemode=true",
+		"-c", "core.symlinks=true",
+		"-c", "core.autocrlf=false",
+		"-c", "core.trustctime=true",
+		"-c", "core.checkStat=default",
+		"-c", "core.attributesFile="+os.DevNull,
+		"status", "--porcelain=v2", "--branch", "--no-renames", "--untracked-files=all", "-z",
+	)
+	cmd.Env = append(cmd.Env, "GIT_ATTR_NOSYSTEM=1")
+	return runGit(cmd, nil)
+}
+
 type deltaEligibility struct {
+	filterIndex     []byte // set only when configured filters require a clean, stable index
 	canUseDelta     bool
 	tracked         map[string]struct{}
 	trackedSymlinks []string
@@ -205,17 +258,17 @@ func inspectDeltaEligibility(ctx context.Context, repo, gitCommonDir string) (de
 	hasExternalAttrs := hasExternalGitAttributes(gitCommonDir)
 
 	var (
-		configSafe bool
-		configErr  error
-		lsOut      []byte
-		lsErr      error
-		wg         sync.WaitGroup
+		configSafe, filters bool
+		configErr           error
+		lsOut               []byte
+		lsErr               error
+		wg                  sync.WaitGroup
 	)
 	if !hasExternalAttrs {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			configSafe, configErr = isConfigDeltaSafe(ctx, repo)
+			configSafe, filters, configErr = deltaConfig(ctx, repo)
 		}()
 	}
 	lsOut, lsErr = runGit(sourceCommand(ctx, repo, "ls-files", "-v", "--stage", "-z"), nil)
@@ -262,6 +315,10 @@ func inspectDeltaEligibility(ctx context.Context, repo, gitCommonDir string) (de
 	elig.tracked = tracked
 	elig.trackedSymlinks = trackedSymlinks
 	elig.canUseDelta = !hasExternalAttrs && configSafe && indexSafe
+	if elig.canUseDelta && filters {
+		elig.filterIndex = lsOut
+		elig.canUseDelta = len(tracked) > 0 && filtersUnused(ctx, repo, tracked)
+	}
 	return elig, nil
 }
 
@@ -291,7 +348,7 @@ func hasExternalGitAttributes(gitCommonDir string) bool {
 func fileHasActiveAttributes(path string) bool {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return false
+		return !errors.Is(err, os.ErrNotExist)
 	}
 	for line := range bytes.SplitSeq(data, []byte("\n")) {
 		trimmed := bytes.TrimSpace(line)
@@ -302,49 +359,100 @@ func fileHasActiveAttributes(path string) bool {
 	return false
 }
 
-func isConfigDeltaSafe(ctx context.Context, repo string) (bool, error) {
-	out, err := runGit(sourceCommand(ctx, repo, "config", "--get-regexp",
-		"^(core\\.(autocrlf|eol|filemode|symlinks|attributesfile|trustctime|checkstat)|filter\\.)"), nil)
+// Config values (including filter commands) can contain newlines. Only
+// NUL records preserve the boundary between a command and the next key.
+func deltaConfig(ctx context.Context, repo string) (safe, filters bool, err error) {
+	out, err := sourceCommand(ctx, repo, "config", "-z", "--get-regexp",
+		"^(core\\.(autocrlf|eol|filemode|symlinks|attributesfile|trustctime|checkstat|ignorestat)|filter\\.)").CombinedOutput()
 	if err != nil {
 		if exitCode(err, 1) {
-			return true, nil
+			return len(out) == 0, false, nil
 		}
-		return false, err
+		return false, false, err
 	}
-	single := make(map[string]string)
-	for line := range strings.SplitSeq(strings.TrimSuffix(string(out), "\n"), "\n") {
-		if line == "" {
+	for len(out) > 0 {
+		record, rest, ok := bytes.Cut(out, []byte{0})
+		if !ok {
+			return false, false, nil
+		}
+		out = rest
+		key, value, ok := strings.Cut(string(record), "\n")
+		if !ok {
+			return false, false, nil
+		}
+		if strings.HasPrefix(key, "filter.") {
+			filters = true
 			continue
 		}
-		key, val, _ := strings.Cut(line, " ")
-		key = strings.ToLower(key)
-		if strings.HasPrefix(key, "filter.") {
-			return false, nil
+		switch key {
+		case "core.autocrlf", "core.ignorestat":
+			safe = strings.EqualFold(value, "false") || value == "0"
+		case "core.eol":
+			safe = value == ""
+		case "core.filemode", "core.symlinks", "core.trustctime":
+			safe = strings.EqualFold(value, "true") || value == "1"
+		case "core.attributesfile":
+			safe = value == os.DevNull
+		case "core.checkstat":
+			safe = strings.EqualFold(value, "default")
+		default:
+			return false, false, nil
 		}
-		single[key] = strings.TrimSpace(val)
+		if !safe {
+			return false, false, nil
+		}
 	}
-	if v, ok := single["core.autocrlf"]; ok && !strings.EqualFold(v, "false") && v != "0" {
-		return false, nil
+	return true, filters, nil
+}
+
+// Ignored .gitattributes files can still affect tracked paths. Reject
+// their presence even if a rule reports the literal value "unspecified".
+func filtersUnused(ctx context.Context, repo string, tracked map[string]struct{}) bool {
+	dirs := make(map[string]bool)
+	var input, expected bytes.Buffer
+	for path := range tracked {
+		for dir := filepath.Dir(path); !dirs[dir]; dir = filepath.Dir(dir) {
+			dirs[dir] = true
+			if _, err := os.Lstat(filepath.Join(repo, dir, ".gitattributes")); !errors.Is(err, os.ErrNotExist) {
+				return false
+			}
+		}
+		input.WriteString(path + "\x00")
+		expected.WriteString(path + "\x00filter\x00unspecified\x00")
 	}
-	if v, ok := single["core.eol"]; ok && v != "" {
-		return false, nil
+	cmd := sourceCommand(ctx, repo, "check-attr", "--stdin", "-z", "filter")
+	cmd.Stdin = &input
+	out, err := cmd.CombinedOutput()
+	return err == nil && bytes.Equal(out, expected.Bytes())
+}
+
+// Keep the full path's file identity and status checks, including index
+// flags that can make status blind to edits.
+func verifyFilterSnapshot(ctx context.Context, repo, common string, versions map[string]snapshotFileVersion, index, status []byte) error {
+	for path, before := range versions {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		after, err := snapshotVersion(repo, path)
+		if err != nil {
+			return err
+		}
+		if before != after {
+			return &domain.SnapshotGuardError{Path: path, Detail: "file changed during snapshot; retry"}
+		}
 	}
-	if v, ok := single["core.filemode"]; ok && (strings.EqualFold(v, "false") || v == "0") {
-		return false, nil
+	current, err := snapshotStatus(ctx, repo, true)
+	if err != nil {
+		return err
 	}
-	if v, ok := single["core.symlinks"]; ok && (strings.EqualFold(v, "false") || v == "0") {
-		return false, nil
+	rechecked, err := inspectDeltaEligibility(ctx, repo, common)
+	if err != nil {
+		return err
 	}
-	if v, ok := single["core.attributesfile"]; ok && v != "" && v != os.DevNull {
-		return false, nil
+	if !bytes.Equal(current, status) || !rechecked.canUseDelta || !bytes.Equal(rechecked.filterIndex, index) {
+		return &domain.SnapshotGuardError{Detail: "source changed during snapshot; retry"}
 	}
-	if v, ok := single["core.trustctime"]; ok && (strings.EqualFold(v, "false") || v == "0") {
-		return false, nil
-	}
-	if v, ok := single["core.checkstat"]; ok && !strings.EqualFold(v, "default") {
-		return false, nil
-	}
-	return true, nil
+	return nil
 }
 
 type porcelainV2Status struct {
@@ -576,6 +684,23 @@ func (s *Store) snapshotWorktreeDelta(
 	return tree, sourceTree, nil
 }
 
+// The full path reads every selected file through git add, including files
+// invisible to git status. Check inode identity and timestamps around that read.
+type snapshotFileVersion struct {
+	dev, ino     uint64
+	size         int64
+	mode         uint32
+	mtime, ctime unix.Timespec
+}
+
+func snapshotVersion(repo, path string) (snapshotFileVersion, error) {
+	var st unix.Stat_t
+	if err := unix.Lstat(filepath.Join(repo, filepath.FromSlash(path)), &st); err != nil {
+		return snapshotFileVersion{}, err
+	}
+	return snapshotFileVersion{uint64(st.Dev), uint64(st.Ino), st.Size, uint32(st.Mode), st.Mtim, st.Ctim}, nil
+}
+
 func (s *Store) snapshotWorktreeFull(
 	ctx context.Context,
 	repo string,
@@ -584,7 +709,7 @@ func (s *Store) snapshotWorktreeFull(
 	tracked map[string]struct{},
 	nestedErr error,
 ) (tree, sourceTree string, err error) {
-	paths, err := snapshotPathsWithTrackedAndNested(ctx, repo, opts, tracked, nestedErr, true)
+	paths, err := snapshotPathsWithTrackedAndNested(ctx, repo, opts, tracked, nestedErr)
 	if err != nil {
 		return "", "", err
 	}
@@ -600,6 +725,16 @@ func (s *Store) snapshotWorktreeFull(
 	}
 	defer os.RemoveAll(indexDir)
 	indexCommand := s.makeIndexCommand(ctx, repo, indexDir)
+	before := make([]snapshotFileVersion, len(paths))
+	for i, path := range paths {
+		if err := ctx.Err(); err != nil {
+			return "", "", err
+		}
+		before[i], err = snapshotVersion(repo, path)
+		if err != nil {
+			return "", "", err
+		}
+	}
 	if len(paths) != 0 {
 		list := strings.NewReader(strings.Join(paths, "\x00") + "\x00")
 		if _, err := runGit(indexCommand("add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"), list); err != nil {
@@ -613,6 +748,18 @@ func (s *Store) snapshotWorktreeFull(
 	tree = gitLine(out)
 	if err := s.checkBuiltTree(ctx, tree, opts, tracked, paths); err != nil {
 		return "", "", err
+	}
+	for i, path := range paths {
+		if err := ctx.Err(); err != nil {
+			return "", "", err
+		}
+		after, err := snapshotVersion(repo, path)
+		if err != nil {
+			return "", "", err
+		}
+		if after != before[i] {
+			return "", "", &domain.SnapshotGuardError{Path: path, Detail: "file changed during snapshot; retry"}
+		}
 	}
 	return tree, sourceTree, nil
 }

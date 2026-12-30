@@ -79,7 +79,7 @@ func (s *Store) RecordConclusion(ctx context.Context, params RecordConclusionPar
 				return err
 			}
 			if found {
-				if record.ExperimentID != params.ExperimentID || record.VariantID != params.VariantID {
+				if record.ExperimentID != params.ExperimentID || record.VariantID != params.VariantID || !sameEvidenceTarget(record, *params.Record) {
 					return fmt.Errorf("%w: client_request_id %q already recorded for a different target; use a unique ID that includes the target, such as <exp>-<var>-<id>",
 						domain.ErrConflict, id)
 				}
@@ -89,14 +89,25 @@ func (s *Store) RecordConclusion(ctx context.Context, params RecordConclusionPar
 			}
 		}
 
-		if params.Record != nil && params.Record.SupersedesJudgmentID != "" {
-			id := params.Record.SupersedesJudgmentID
-			_, found, err := findConclusion(ctx, tx, conclusionByIDSQL, params.ExperimentID, id)
-			if err != nil {
-				return err
-			}
-			if !found {
-				return fmt.Errorf("%w: superseded judgment %q in experiment %q", domain.ErrNotFound, id, params.ExperimentID)
+		var implicitID string
+		if rec := params.Record; rec != nil {
+			if id := rec.SupersedesJudgmentID; id != "" {
+				_, found, err := findConclusion(ctx, tx, conclusionByIDSQL, params.ExperimentID, id)
+				if err != nil {
+					return err
+				}
+				if !found {
+					return fmt.Errorf("%w: superseded judgment %q in experiment %q", domain.ErrNotFound, id, params.ExperimentID)
+				}
+			} else if rec.Transition != "" && rec.Transition != domain.JudgmentTransitionInitial {
+				// An empty variant matches only experiment-level judgments.
+				err := tx.QueryRowContext(ctx, latestTargetConclusionSQL, params.ExperimentID, params.VariantID).Scan(&implicitID)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
+				if implicitID == "" || implicitID == rec.ID {
+					return fmt.Errorf("%w: transition %q requires an earlier judgment of the same target", domain.ErrInvalidArgument, rec.Transition)
+				}
 			}
 		}
 
@@ -106,6 +117,11 @@ func (s *Store) RecordConclusion(ctx context.Context, params RecordConclusionPar
 			}
 		}
 
+		if rec := params.Record; rec != nil {
+			if err := validateFrozenEvidence(*rec, exp.Name); err != nil {
+				return err
+			}
+		}
 		if result.Variant == nil {
 			result.Experiment, err = scanExperiment(tx.QueryRowContext(ctx, `
 				UPDATE experiments SET note = COALESCE(?, note), conclusion = COALESCE(?, conclusion)
@@ -126,7 +142,11 @@ func (s *Store) RecordConclusion(ctx context.Context, params RecordConclusionPar
 		if params.Record == nil {
 			return nil
 		}
+		// BeforeCommit may have filled in the verified evidence.
 		record := *params.Record
+		if implicitID != "" {
+			record.SupersedesJudgmentID = implicitID
+		}
 		for _, ref := range params.PinArtifacts {
 			pinned, err := pinJudgedArtifact(ctx, tx, params.ExperimentID, ref, params.HasFile)
 			if err != nil {
@@ -191,6 +211,56 @@ func (s *Store) RecordConclusion(ctx context.Context, params RecordConclusionPar
 	return result, nil
 }
 
+func sameEvidenceTarget(old, next domain.ConclusionRecord) bool {
+	if old.EvidenceRequestDigest != "" || next.EvidenceRequestDigest != "" {
+		return old.EvidenceRequestDigest == next.EvidenceRequestDigest
+	}
+	if len(old.MoreEvidence) == 0 && len(next.MoreEvidence) == 0 {
+		return true
+	}
+	if old.PlanID != next.PlanID || len(old.MoreEvidence) != len(next.MoreEvidence) || old.EvidenceID != next.EvidenceID {
+		return false
+	}
+	for i, ev := range old.MoreEvidence {
+		if ev.EvidenceID != next.MoreEvidence[i].EvidenceID || !ev.Query.Equal(next.MoreEvidence[i].Query) {
+			return false
+		}
+	}
+	return true
+}
+
+func validateFrozenEvidence(rec domain.ConclusionRecord, experiment string) error {
+	missingPrimary := rec.Evidence == nil || rec.EvidenceID == "" || rec.Evidence.EvidenceID != rec.EvidenceID
+	if len(rec.MoreEvidence) >= domain.MaxConclusionEvidence || len(rec.MoreEvidence) > 0 && missingPrimary {
+		return fmt.Errorf("%w: expected a primary comparison and at most 8 total evidences", domain.ErrInvalidArgument)
+	}
+	if rec.Evidence == nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	for _, ev := range rec.Snapshots() {
+		if len(rec.MoreEvidence) > 0 && (ev.EvidenceID == "" || seen[ev.EvidenceID] || ev.Query.Experiment != experiment) {
+			return fmt.Errorf("%w: evidence must be distinct and belong to experiment %q", domain.ErrInvalidArgument, experiment)
+		}
+		seen[ev.EvidenceID] = true
+	}
+	if len(rec.MoreEvidence) == 0 {
+		return nil
+	}
+	frozen, err := json.Marshal(struct {
+		Evidence       *domain.CompareEvidence       `json:"evidence"`
+		Interpretation *domain.CompareInterpretation `json:"interpretation,omitempty"`
+		MoreEvidence   []domain.CompareEvidence      `json:"more_evidence,omitempty"`
+	}{rec.Evidence, rec.Interpretation, rec.MoreEvidence})
+	if err != nil {
+		return err
+	}
+	if len(frozen) > domain.MaxFrozenEvidenceBytes {
+		return fmt.Errorf("%w: frozen evidence exceeds 8 MiB", domain.ErrInvalidArgument)
+	}
+	return nil
+}
+
 // ListConclusions returns conclusion records in ledger order. An empty variantID returns every
 // record of the experiment, both experiment-level and variant-level.
 func (s *Store) ListConclusions(ctx context.Context, experimentID, variantID string) ([]domain.ConclusionRecord, error) {
@@ -205,20 +275,19 @@ func (s *Store) FindConclusionByID(ctx context.Context, experimentID, conclusion
 	return findConclusion(ctx, s.reader, conclusionByIDSQL, experimentID, conclusionID)
 }
 
+// FindConclusionByClientRequestID returns the earliest match in experimentID,
+// falling back to the earliest match elsewhere for cross-experiment conflict
+// detection. A replay checks the experiment, variant and ordered multi-evidence target.
+func (s *Store) FindConclusionByClientRequestID(ctx context.Context, experimentID, clientRequestID string) (domain.ConclusionRecord, bool, error) {
+	if clientRequestID == "" {
+		return domain.ConclusionRecord{}, false, nil
+	}
+	return findConclusion(ctx, s.reader, conclusionByRequestIDSQL, clientRequestID, experimentID)
+}
+
 // FindConclusionByEvidenceID returns the most recent record bound to the given evidence snapshot.
 func (s *Store) FindConclusionByEvidenceID(ctx context.Context, experimentID, evidenceID string) (domain.ConclusionRecord, bool, error) {
 	return findConclusion(ctx, s.reader, conclusionByEvidenceIDSQL, experimentID, evidenceID)
-}
-
-// GetLatestConclusionID returns the judgment ID of the most recent record, or "" when there is
-// none. As in ListConclusions, an empty variantID covers every record of the experiment.
-func (s *Store) GetLatestConclusionID(ctx context.Context, experimentID, variantID string) (string, error) {
-	var id string
-	err := s.reader.QueryRowContext(ctx, latestConclusionIDSQL, experimentID, variantID, variantID).Scan(&id)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
-	}
-	return id, err
 }
 
 // GetLatestEvidenceConclusion returns the most recent record that carries an evidence snapshot,
@@ -244,12 +313,13 @@ const (
 	conclusionByRequestIDSQL = "SELECT " + eventColumns + " FROM events WHERE type = 'conclusion_recorded'" +
 		" AND json_extract(payload_json, '$.client_request_id') = ? ORDER BY experiment_id = ? DESC, seq ASC LIMIT 1"
 	conclusionByEvidenceIDSQL = selectConclusions +
-		" AND COALESCE(json_extract(payload_json, '$.evidence_id'), '') = ?" +
+		" AND (COALESCE(json_extract(payload_json, '$.evidence_id'), '') = ?2" +
+		" OR EXISTS (SELECT 1 FROM json_each(events.payload_json,'$.more_evidence') WHERE json_extract(value,'$.evidence_id') = ?2))" +
 		" AND json_extract(payload_json, '$.evidence') IS NOT NULL ORDER BY seq DESC LIMIT 1"
 	latestEvidenceConclusionSQL = selectConclusions +
 		" AND json_extract(payload_json, '$.evidence') IS NOT NULL ORDER BY seq DESC LIMIT 1"
-	latestConclusionIDSQL = "SELECT COALESCE(json_extract(payload_json, '$.id'), '')" + conclusionsWhere +
-		" AND (? = '' OR json_extract(payload_json, '$.variant_id') = ?) ORDER BY seq DESC LIMIT 1"
+	latestTargetConclusionSQL = "SELECT COALESCE(json_extract(payload_json, '$.id'), '')" + conclusionsWhere +
+		" AND COALESCE(json_extract(payload_json, '$.variant_id'), '') = ? ORDER BY seq DESC LIMIT 1"
 )
 
 func listConclusions(ctx context.Context, db rowsQuerier, experimentID string) ([]domain.ConclusionRecord, error) {

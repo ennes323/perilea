@@ -36,7 +36,7 @@ func buildVersion(v string) string {
 func main() {
 	version = buildVersion(version)
 	rt := cli.Runtime{RunHub: runHub, RunWorker: runWorker, RunShim: worker.RunShim, RunMCP: runMCP, SkillFS: skills.PerileaFS}
-	if err := cli.NewRootCmdWithRuntime(version, rt).Execute(); err != nil {
+	if err := cli.Execute(cli.NewRootCmdWithRuntime(version, rt), os.Args[1:]); err != nil {
 		os.Exit(1)
 	}
 }

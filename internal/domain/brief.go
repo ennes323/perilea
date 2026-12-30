@@ -39,26 +39,29 @@ type BriefJudgment struct {
 
 // BriefVariantSummary summarizes one variant's current snapshot and latest recorded judgment.
 type BriefVariantSummary struct {
-	VariantID      string         `json:"variant_id"`
-	VariantName    string         `json:"variant_name"`
-	Revision       int            `json:"revision"`
-	SnapshotCommit string         `json:"snapshot_commit"`
-	CodeTreeHash   string         `json:"code_tree_hash"`
-	Note           string         `json:"note,omitempty"`
-	Conclusion     string         `json:"conclusion,omitempty"`
-	EvidenceStatus EvidenceStatus `json:"evidence_status,omitempty"`
-	LatestJudgment *BriefJudgment `json:"latest_judgment,omitempty"`
+	VariantID        string         `json:"variant_id"`
+	VariantName      string         `json:"variant_name"`
+	Revision         int            `json:"revision"`
+	SnapshotCommit   string         `json:"snapshot_commit"`
+	CodeTreeHash     string         `json:"code_tree_hash"`
+	Note             string         `json:"note,omitempty"`
+	Conclusion       string         `json:"conclusion,omitempty"`
+	EvidenceStatus   EvidenceStatus `json:"evidence_status,omitempty"`
+	LatestJudgmentID string         `json:"latest_judgment_id,omitempty"`
+	LatestJudgment   *BriefJudgment `json:"latest_judgment,omitempty"`
 }
 
 // BriefReport is the handover summary returned by CLI `perilea brief` and MCP `brief`.
 type BriefReport struct {
-	Experiment     Experiment            `json:"experiment"`
-	Variant        *Variant              `json:"variant,omitempty"`
-	LatestJudgment *BriefJudgment        `json:"latest_judgment,omitempty"`
-	History        []BriefJudgment       `json:"history,omitempty"`
-	Variants       []BriefVariantSummary `json:"variants,omitempty"`
-	Lineage        []BriefLineageEntry   `json:"lineage,omitempty"`
-	LinkedPlans    []BriefLinkedPlan     `json:"linked_plans,omitempty"`
-	OpenQuestions  []BriefOpenQuestion   `json:"open_questions,omitempty"`
-	CurrentNames   *CurrentNames         `json:"current_names,omitempty"`
+	Experiment       Experiment            `json:"experiment"`
+	Variant          *Variant              `json:"variant,omitempty"`
+	LatestJudgment   *BriefJudgment        `json:"latest_judgment,omitempty"`
+	LatestJudgmentID string                `json:"latest_judgment_id,omitempty"`
+	VariantJudgments []BriefJudgment       `json:"variant_judgments,omitempty"`
+	History          []BriefJudgment       `json:"history,omitempty"`
+	Variants         []BriefVariantSummary `json:"variants,omitempty"`
+	Lineage          []BriefLineageEntry   `json:"lineage,omitempty"`
+	LinkedPlans      []BriefLinkedPlan     `json:"linked_plans,omitempty"`
+	OpenQuestions    []BriefOpenQuestion   `json:"open_questions,omitempty"`
+	CurrentNames     *CurrentNames         `json:"current_names,omitempty"`
 }

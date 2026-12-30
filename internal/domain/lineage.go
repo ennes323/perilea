@@ -31,6 +31,7 @@ type BriefLinkedPlan struct {
 	PrimaryMetric            string                      `json:"primary_metric,omitempty"`
 	SideEffectMetrics        []string                    `json:"side_effect_metrics,omitempty"`
 	DesignVerificationStatus DesignVerificationStatus    `json:"design_verification_status,omitempty"`
+	DesignVerificationReason string                      `json:"design_verification_reason,omitempty"`
 	AcceptanceSummary        string                      `json:"acceptance_summary,omitempty"`
 }
 

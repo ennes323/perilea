@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"syscall"
+	"time"
 
 	"github.com/ennes323/perilea/internal/domain"
 )
@@ -15,19 +16,52 @@ import (
 // UpgradePersistentWorker atomically installs binaryPath into <work_root>/bin/perilea
 // (verifying SHA-256) and restarts the remote Worker service without stopping running shims.
 func UpgradePersistentWorker(ctx context.Context, opts SSHOptions, binaryPath string) error {
+	return upgradePersistentWorker(ctx, opts, binaryPath, 2*time.Minute, 20*time.Second)
+}
+
+func upgradeUploadContext(ctx context.Context, transfer, restart time.Duration) (context.Context, context.CancelFunc) {
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining < transfer+restart {
+			// Reserve restart time without consuming more than half of a
+			// short caller deadline. Both phases still respect the parent.
+			transfer = min(transfer, remaining-min(restart, remaining/2))
+		}
+	}
+	return context.WithTimeout(ctx, transfer)
+}
+
+func upgradePersistentWorker(ctx context.Context, opts SSHOptions, binaryPath string, transfer, restart time.Duration) error {
 	if err := domain.ValidateSSHTarget(opts.Target); err != nil {
 		return err
 	}
 	if err := domain.ValidateRemoteWorkRoot(opts.WorkRoot); err != nil {
 		return err
 	}
+	uploadCtx, cancelUpload := upgradeUploadContext(ctx, transfer, restart)
+	defer cancelUpload()
 	source, cleanup, expectedSHA, err := openDistBinary(binaryPath)
 	if err != nil {
 		return err
 	}
 	defer cleanup()
-	command := ephemeralShellCommand(upgradePersistentScript, opts.WorkRoot, ".perilea-"+domain.NewULID(), expectedSHA)
-	return deployEphemeralSSH(ctx, opts, command, source)
+	args := []string{opts.WorkRoot, ".perilea-" + domain.NewULID(), expectedSHA}
+	if err := deployEphemeralSSH(uploadCtx, opts, ephemeralShellCommand(upgradeUploadScript, args...), source); err != nil {
+		return err
+	}
+	cancelUpload()
+	restartCtx, cancelRestart := context.WithTimeout(ctx, restart)
+	defer cancelRestart()
+	_, err = runEphemeralSSH(restartCtx, opts, ephemeralShellCommand(upgradePersistentScript, args...), nil)
+	if err != nil {
+		// If SSH failed before the remote trap was installed, the uploaded
+		// file still belongs to this attempt. Never sweep other upgrades.
+		cleanupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		command := ephemeralShellCommand(`rm -f -- "$1/bin/$2"`, args[0], args[1])
+		_, _ = runEphemeralSSH(cleanupCtx, opts, command, nil)
+	}
+	return err
 }
 
 func openDistBinary(binaryPath string) (io.Reader, func(), string, error) {
@@ -64,13 +98,14 @@ func openDistBinary(binaryPath string) (io.Reader, func(), string, error) {
 	return source, cleanup, cached.sha, nil
 }
 
-const upgradePersistentScript = `
+const upgradePrelude = `
 umask 077
 r=$1
 tmp="$r/bin/$2"
 expected=$3
 mkdir -p -- "$r/bin"
-trap 'rm -f -- "$tmp"' 0
+local_tmp=
+trap 'rm -f -- "$tmp"; if [ -n "$local_tmp" ]; then rm -f -- "$local_tmp"; fi' 0
 trap 'exit 1' HUP INT TERM
 if command -v sha256sum >/dev/null 2>&1; then
     hash_binary() { sha256sum "$1"; }
@@ -91,15 +126,16 @@ if [ -d "$bin" ]; then
     printf '%s\n' 'distribution binary destination is a directory' >&2
     exit 1
 fi
+`
+
+const upgradeUploadScript = upgradePrelude + `
 actual=
 if [ -f "$bin" ] && [ ! -L "$bin" ]; then
     actual=$(hash_binary "$bin") || sha_mismatch
 fi
 if [ "${actual%% *}" = "$expected" ]; then
-    cached=1
     printf 'cached\n'
 else
-    cached=0
     if command -v gzip >/dev/null 2>&1; then
         printf 'gzip\n'
         gzip -dc > "$tmp" || sha_mismatch
@@ -111,7 +147,19 @@ else
     [ "${actual%% *}" = "$expected" ] || sha_mismatch
 fi
 
-# Stage the verified upload first. Check the live unit or lock just before
+# Only the separate restart command may change a managed binary.
+trap - 0 HUP INT TERM
+`
+
+const upgradePersistentScript = upgradePrelude + `
+# Revalidate the exact file handed off between SSH sessions.
+source="$tmp"
+if [ ! -e "$tmp" ]; then source="$bin"; fi
+[ -f "$source" ] && [ ! -L "$source" ] || sha_mismatch
+actual=$(hash_binary "$source") || sha_mismatch
+[ "${actual%% *}" = "$expected" ] || sha_mismatch
+
+# Check the live unit or lock just before
 # changing either executable, including on a cache hit.
 local_bin="$HOME/.local/bin/perilea"
 refuse() {
@@ -224,10 +272,14 @@ no_user_manager() {
     [ ! -d /run/systemd/system ] && [ -r /proc/1/comm ] || return 1
     IFS= read -r init < /proc/1/comm || return 1
     case "$init" in ""|systemd) return 1 ;; esac
-    runtime=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+    case "${XDG_CONFIG_HOME:-}" in
+      /*) config_home=$XDG_CONFIG_HOME ;;
+      *) config_home="${HOME:+$HOME/.config}" ;;
+    esac
+    case "$config_home" in /*) ;; *) return 1;; esac
     [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ ! -e "$runtime/bus" ] &&
         [ ! -e "$runtime/systemd/private" ] || return 1
-    for dir in "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user" "$runtime/systemd/user" /etc/systemd/user /usr/local/lib/systemd/user /usr/lib/systemd/user; do
+    for dir in "$config_home/systemd/user" "$runtime/systemd/user" /etc/systemd/user /usr/local/lib/systemd/user /usr/lib/systemd/user; do
         unit="$dir/perilea-worker.service"
         [ ! -e "$unit" ] && [ ! -L "$unit" ] || return 1
     done
@@ -235,16 +287,25 @@ no_user_manager() {
 
 state=not-found
 pid=
-if command -v systemctl >/dev/null 2>&1; then
-    if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
+case "$(uname -s)" in
+Linux)
+    case "${XDG_RUNTIME_DIR:-}" in
+      /*) runtime=$XDG_RUNTIME_DIR ;;
+      *)
+        unset XDG_RUNTIME_DIR
         runtime="/run/user/$(id -u)"
-        if [ -d "$runtime" ]; then export XDG_RUNTIME_DIR="$runtime"; fi
-    fi
-    if ! state=$(unit_property LoadState); then
+        if [ -d "$runtime" ] && [ ! -L "$runtime" ] &&
+           [ "$(stat -c "%u:%a" "$runtime" 2>/dev/null)" = "$(id -u):700" ]; then
+          export XDG_RUNTIME_DIR="$runtime"
+        fi ;;
+    esac
+    if ! command -v systemctl >/dev/null 2>&1 || ! state=$(unit_property LoadState); then
         no_user_manager || refuse "cannot determine systemd user manager status; check the user bus"
         state=not-found
-    fi
-fi
+    fi ;;
+Darwin) : ;;
+*) refuse "cannot determine remote OS" ;;
+esac
 case "$state" in
     loaded) check_service ;;
     not-found)
@@ -255,19 +316,17 @@ case "$state" in
     *) refuse "unexpected systemd LoadState=$state; inspect or reinstall perilea-worker.service" ;;
 esac
 
-if [ "$cached" = 1 ]; then
-    chmod -- 0755 "$bin"
-else
-    chmod -- 0755 "$tmp"
-    mv -f -- "$tmp" "$bin"
-fi
-trap - 0 HUP INT TERM
+# Prepare both copies before changing either name. Keep cleanup armed
+# through both renames, including the cached-proxy case.
 if [ -f "$local_bin" ] && [ ! -L "$local_bin" ]; then
-    local_tmp="$HOME/.local/bin/.perilea-upgrade.$$"
-    cp -f -- "$bin" "$local_tmp"
+    local_tmp="$HOME/.local/bin/.perilea-upgrade.$2"
+    cp -f -- "$source" "$local_tmp"
     chmod -- 0755 "$local_tmp"
-    mv -f -- "$local_tmp" "$local_bin"
 fi
+chmod -- 0755 "$source"
+if [ "$source" = "$tmp" ]; then mv -f -- "$tmp" "$bin"; fi
+if [ -n "$local_tmp" ]; then mv -f -- "$local_tmp" "$local_bin"; fi
+trap - 0 HUP INT TERM
 
 if [ "$state" = loaded ]; then
     systemctl --user restart perilea-worker.service
@@ -276,13 +335,15 @@ fi
 if [ -n "$pid" ]; then
     # Recheck ownership after the binary copies. Wait for the lock, since
     # the process can remain a zombie after releasing it.
+    date +%s >/dev/null || refuse "cannot time detached Worker shutdown"
     owns_lock || refuse "$uncertain"
     kill -TERM "$pid" || refuse "cannot stop Worker $pid"
-    checks=100
+    # Worker shutdown can use ten seconds. Bound the wait by elapsed
+    # time even with an expensive flock probe or integer-only sleep.
+    deadline=$(($(date +%s) + 16))
     until lock_free; do
-        [ "$?" -eq 75 ] && [ "$checks" -gt 0 ] || refuse "worker.lock did not become available"
+        [ "$?" -eq 75 ] && [ "$(date +%s)" -lt "$deadline" ] || refuse "worker.lock did not become available"
         sleep 0.05 2>/dev/null || sleep 1
-        checks=$((checks - 1))
     done
 fi
 if command -v setsid >/dev/null 2>&1; then

@@ -82,23 +82,24 @@ func writeWorkerInstall(out io.Writer, r WorkerInstallResult) error {
 }
 
 func installWorker(ctx context.Context, root, pathEnv string) (WorkerInstallResult, error) {
+	return installWorkerUnit(ctx, root, pathEnv, true)
+}
+
+func installWorkerUnit(ctx context.Context, root, pathEnv string, start bool) (WorkerInstallResult, error) {
 	var r WorkerInstallResult
 	if installHost.goos != "linux" {
 		return r, fmt.Errorf("worker install supports Linux with systemd --user only; run `perilea worker start` in a service manager of this host")
 	}
 	if root == "" {
-		return r, fmt.Errorf("Worker root is required")
+		return r, invalidArg("Worker root is required")
 	}
 	root, err := filepath.Abs(root)
 	if err != nil {
 		return r, err
 	}
-	binary, err := installHost.executable()
+	binary, err := installBinary()
 	if err != nil {
-		return r, fmt.Errorf("find the perilea binary: %w", err)
-	}
-	if !filepath.IsAbs(binary) {
-		return r, fmt.Errorf("perilea binary path %q is not absolute", binary)
+		return r, err
 	}
 	r.Root, r.Binary, r.Unit = root, binary, workerUnitName
 	r.Path, r.Warnings = installPath(pathEnv)
@@ -114,60 +115,112 @@ func installWorker(ctx context.Context, root, pathEnv string) (WorkerInstallResu
 		r.Warnings = append(r.Warnings, fmt.Sprintf("worker executable %s is outside the paths managed by perilea node upgrade; reinstall from %s or $HOME/.local/bin/perilea", binary, rootBin))
 	}
 
+	unit, err := workerUnit(binary, root, r.Path)
+	if err != nil {
+		return r, err
+	}
+	if err := validateServiceSocket(filepath.Join(root, "worker.sock")); err != nil {
+		return r, err
+	}
+
+	svc := systemdService{workerUnitName, "worker", root}
+	state, err := svc.install(ctx, binary, unit, upOptions{}, start)
+	r.UnitPath, r.Changed, r.Linger = state.UnitPath, state.Changed, state.Linger
+	r.Enabled, r.Active = state.Enabled, state.Active
+	return r, err
+}
+
+func installBinary() (string, error) {
+	binary, err := installHost.executable()
+	if err != nil {
+		return "", fmt.Errorf("find the perilea binary: %w", err)
+	}
+	if !filepath.IsAbs(binary) {
+		return "", fmt.Errorf("perilea binary path %q is not absolute", binary)
+	}
+	return binary, nil
+}
+
+type unitInstallState struct {
+	UnitPath                         string
+	Changed, Linger, Enabled, Active bool
+}
+
+// install returns the progress made even if a later step fails.
+func (svc systemdService) install(ctx context.Context, binary, unit string, opts upOptions, start bool) (unitInstallState, error) {
+	var r unitInstallState
 	systemctl, err := exec.LookPath("systemctl")
 	if err != nil {
+		if svc.kind == "hub" {
+			return r, fmt.Errorf("systemctl not found on PATH: this host has no systemd; run `perilea up` or `perilea hub start`")
+		}
 		return r, fmt.Errorf("systemctl not found on PATH: this host has no systemd; run `perilea worker start` in another service manager")
 	}
-	fragment, err := runInstallCmd(ctx, systemctl, "--user", "show", workerUnitName, "--property=FragmentPath", "--value")
+	fragment, err := runInstallCmd(ctx, systemctl, "--user", "show", svc.unit, "--property=FragmentPath", "--value")
 	if err != nil {
-		return r, fmt.Errorf("systemd user manager is unreachable (check XDG_RUNTIME_DIR and the user bus): %s", fragment)
+		return r, fmt.Errorf("systemd user manager is unreachable (check XDG_RUNTIME_DIR and the user bus): %w", err)
 	}
 	if err := requireLinger(ctx); err != nil {
 		return r, err
 	}
 	r.Linger = true
 
-	unit, err := workerUnit(binary, root, r.Path)
-	if err != nil {
-		return r, err
-	}
 	dir, err := userUnitDir()
 	if err != nil {
 		return r, err
 	}
-	r.UnitPath = filepath.Join(dir, workerUnitName)
+	r.UnitPath = filepath.Join(dir, svc.unit)
 	if fragment != "" && fragment != r.UnitPath {
-		return r, fmt.Errorf("refusing to shadow %s already loaded from %s", workerUnitName, fragment)
+		return r, fmt.Errorf("refusing to shadow %s already loaded from %s", svc.unit, fragment)
 	}
 	switch existing, err := os.ReadFile(r.UnitPath); {
 	case err == nil && string(existing) == unit:
 	case err == nil:
-		return r, fmt.Errorf("%s exists and differs from the unit to install; compare it, then run `systemctl --user disable --now %s` and remove it to reinstall", r.UnitPath, workerUnitName)
+		return r, fmt.Errorf("%s exists and differs from the unit to install; compare it, then run `systemctl --user disable --now %s` and remove it to reinstall", r.UnitPath, svc.unit)
 	case errors.Is(err, os.ErrNotExist):
 		if err := writeNewFile(r.UnitPath, unit); err != nil {
 			return r, err
 		}
 		r.Changed = true
-		if out, err := runInstallCmd(ctx, systemctl, "--user", "daemon-reload"); err != nil {
-			return r, fmt.Errorf("systemctl --user daemon-reload: %s", out)
-		}
 	default:
 		return r, err
 	}
 
-	r.Enabled = installState(ctx, systemctl, "is-enabled") == "enabled"
-	r.Active = installState(ctx, systemctl, "is-active") == "active"
-	if !r.Enabled || !r.Active {
-		if out, err := runInstallCmd(ctx, systemctl, "--user", "enable", "--now", workerUnitName); err != nil {
-			return r, fmt.Errorf("systemctl --user enable --now %s: %s", workerUnitName, out)
+	// up stages both files before reloading and verifying the pair.
+	if !start {
+		return r, nil
+	}
+	if r.Changed {
+		if _, err := runInstallCmd(ctx, systemctl, "--user", "daemon-reload"); err != nil {
+			return r, fmt.Errorf("systemctl --user daemon-reload: %w", err)
 		}
-		r.Enabled = installState(ctx, systemctl, "is-enabled") == "enabled"
-		r.Active = installState(ctx, systemctl, "is-active") == "active"
+	}
+	if err := svc.verify(ctx, systemctl, dir, binary, opts); err != nil {
+		return r, fmt.Errorf("verify %s: %w", svc.unit, err)
+	}
+	inspectState := func() {
+		r.Enabled = unitState(ctx, systemctl, svc.unit, "is-enabled") == "enabled"
+		r.Active = unitState(ctx, systemctl, svc.unit, "is-active") == "active"
+	}
+	inspectState()
+	if !r.Enabled || !r.Active {
+		if _, err := runInstallCmd(ctx, systemctl, "--user", "enable", "--now", svc.unit); err != nil {
+			return r, fmt.Errorf("systemctl --user enable --now %s: %w", svc.unit, err)
+		}
+		inspectState()
 	}
 	if !r.Enabled || !r.Active {
-		return r, fmt.Errorf("%s is not enabled and active after start (enabled=%t, active=%t); read `journalctl --user -u %s`", workerUnitName, r.Enabled, r.Active, workerUnitName)
+		return r, fmt.Errorf("%s is not enabled and active after start (enabled=%t, active=%t); read `journalctl --user -u %s`", svc.unit, r.Enabled, r.Active, svc.unit)
 	}
 	return r, nil
+}
+
+func unitState(ctx context.Context, systemctl, unitName, query string) string {
+	out, err := runInstallCmd(ctx, systemctl, "--user", query, unitName)
+	if err != nil {
+		return ""
+	}
+	return out
 }
 
 // requireLinger fails when systemd would stop the user's services at logout.
@@ -182,7 +235,7 @@ func requireLinger(ctx context.Context) error {
 	}
 	out, err := runInstallCmd(ctx, loginctl, "show-user", u.Uid, "--property=Linger", "--value")
 	if err != nil {
-		return fmt.Errorf("cannot verify user lingering (loginctl show-user: %s); run `sudo loginctl enable-linger %s` and retry", out, u.Username)
+		return fmt.Errorf("cannot verify user lingering (loginctl show-user: %w); run `sudo loginctl enable-linger %s` and retry", err, u.Username)
 	}
 	if out != "yes" {
 		return fmt.Errorf("user lingering is off, so systemd stops the Worker at logout; run `sudo loginctl enable-linger %s` and retry (nothing was installed)", u.Username)
@@ -225,25 +278,25 @@ func writeNewFile(path, content string) error {
 	return nil
 }
 
-func installState(ctx context.Context, systemctl, query string) string {
-	out, _ := runInstallCmd(ctx, systemctl, "--user", query, workerUnitName)
-	return out
-}
-
 func runInstallCmd(ctx context.Context, name string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
-	if installHost.goos == "linux" && os.Getenv("XDG_RUNTIME_DIR") == "" {
+	if installHost.goos == "linux" && !filepath.IsAbs(os.Getenv("XDG_RUNTIME_DIR")) {
+		runtimeDir := ""
 		dir := installHost.runtimeDir
 		if fi, err := os.Lstat(dir); err == nil && fi.Mode() == os.ModeDir|0700 {
 			if st, ok := fi.Sys().(*syscall.Stat_t); ok && int(st.Uid) == os.Getuid() {
-				cmd.Env = append(os.Environ(), "XDG_RUNTIME_DIR="+dir)
+				runtimeDir = dir
 			}
 		}
+		cmd.Env = append(os.Environ(), "XDG_RUNTIME_DIR="+runtimeDir)
 	}
-	var out bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &out
-	err := cmd.Run()
-	return strings.TrimSpace(out.String()), err
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	stdout, err := cmd.Output()
+	if detail := strings.TrimSpace(stderr.String()); err != nil && detail != "" {
+		err = fmt.Errorf("%w: %s", err, detail)
+	}
+	return strings.TrimSpace(string(stdout)), err
 }
 
 // installPath keeps the absolute entries of the install-time PATH so the unit finds uv as the shell does.

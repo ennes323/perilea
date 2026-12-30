@@ -18,6 +18,8 @@ func (s DesignVerificationStatus) Valid() bool {
 type DesignFindingKind string
 
 const (
+	DesignFindingNoSucceededRuns          DesignFindingKind = "no_succeeded_runs"
+	DesignFindingIncompleteCells          DesignFindingKind = "incomplete_cells"
 	DesignFindingIntendedChangeMissing    DesignFindingKind = "intended_change_missing"
 	DesignFindingIntendedChangeUnwired    DesignFindingKind = "intended_change_unwired"
 	DesignFindingControlledVarChanged     DesignFindingKind = "controlled_var_changed"
@@ -32,6 +34,11 @@ const (
 	DesignFindingOperatingPointMismatch   DesignFindingKind = "operating_point_mismatch"
 	DesignFindingOperatingPointUnverified DesignFindingKind = "operating_point_unverified"
 	DesignFindingResourceBudgetExceeded   DesignFindingKind = "resource_budget_exceeded"
+
+	// DesignFindingUnknownChangedVarsCandidate marks a changed_vars_by_arm entry for no declared arm or variant.
+	DesignFindingUnknownChangedVarsCandidate DesignFindingKind = "changed_vars_unknown_candidate"
+	// DesignFindingAcceptanceNoCandidates marks baseline acceptance criteria with no candidate besides the baseline.
+	DesignFindingAcceptanceNoCandidates DesignFindingKind = "acceptance_no_candidates"
 )
 
 type DesignFinding struct {

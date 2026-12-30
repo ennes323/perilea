@@ -18,6 +18,14 @@ const (
 type AssetKey struct {
 	Kind AssetKind
 	ID   string // Dataset IDs use "<name>@<manifest_hash>".
+	// External aliases can share a digest but require distinct direct paths.
+	ArtifactID string
+}
+
+// TransferKey shares one worker upload across every alias of the same bytes.
+func (k AssetKey) TransferKey() AssetKey {
+	k.ArtifactID = ""
+	return k
 }
 
 type PrepareRequest struct {
@@ -58,10 +66,10 @@ func PlanPrepare(runs []QueuedRun, nodes []NodeSnapshot, assigned []Assignment, 
 		affinity int
 		free     float64
 	}
-	minRAM := opts.minRAM()
+
 	var requests []PrepareRequest
 	// Reused across run and node pairs, and allocated only once an asset is missing.
-	var missing map[AssetKey]struct{}
+	var missing map[AssetKey]AssetKey
 nextRun:
 	for _, run := range orderedRuns(runs) {
 		if handledRuns[run.Run.ID] || len(run.RequiredAssets) == 0 {
@@ -71,22 +79,16 @@ nextRun:
 		var bestScore nodeScore
 		var bestMissing []AssetKey
 		for i, node := range nodes {
-			if !run.allowsNode(node.Node) || !node.hasRAM(minRAM) {
+			if !run.Eligible(node, opts) {
 				continue
 			}
-			capable, available := 0, 0
+			available := 0
 			for _, gpu := range node.GPUs {
-				if run.GPUMemoryMiB > 0 && gpu.VRAMTotalMiB < run.GPUMemoryMiB {
-					continue
-				}
-				capable++
 				if gpu.canFit(allocated[node.Node.ID][gpu.key()], run.GPUMemoryMiB) {
 					available++
 				}
 			}
-			if capable < run.GPUsRequired {
-				continue
-			}
+
 			if run.GPUsRequired > 0 && atGPURunLimit(node.Node, gpuRuns[node.Node.ID]) {
 				available = 0
 			}
@@ -94,9 +96,12 @@ nextRun:
 			for _, key := range run.RequiredAssets {
 				if !node.ReadyAssets[key] {
 					if missing == nil {
-						missing = make(map[AssetKey]struct{})
+						missing = make(map[AssetKey]AssetKey)
 					}
-					missing[key] = struct{}{}
+					transfer := key.TransferKey()
+					if prev, ok := missing[transfer]; !ok || key.ArtifactID < prev.ArtifactID {
+						missing[transfer] = key
+					}
 				}
 			}
 			if len(missing) == 0 {
@@ -136,7 +141,7 @@ nextRun:
 			bestMissing = make([]AssetKey, 0, pending)
 			for key := range missing {
 				if !node.PreparingAssets[key] {
-					bestMissing = append(bestMissing, key)
+					bestMissing = append(bestMissing, missing[key])
 				}
 			}
 		}

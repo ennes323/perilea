@@ -58,7 +58,14 @@ func serveJSONRequest[Request, Response any](call func(*http.Request, Request) (
 			domain.NormalizeVars(req.Spec.MatrixVars)
 		case *CompareRequest:
 			domain.NormalizeVars(req.BaselineValue)
+		case *CompareBatchRequest:
+			domain.NormalizeVars(req.BaselineValue)
 		case *ConcludeRequest:
+			for _, ref := range req.MoreEvidence {
+				if ref.CompareQuery != nil {
+					domain.NormalizeVars(ref.CompareQuery.BaselineValue)
+				}
+			}
 			if req.CompareQuery != nil {
 				domain.NormalizeVars(req.CompareQuery.BaselineValue)
 			}

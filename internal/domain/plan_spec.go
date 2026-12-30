@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 )
@@ -26,22 +27,24 @@ type PlanArtifactSpec struct {
 }
 
 type PlanStepSpec struct {
-	Name                string             `json:"name"`
-	Kind                string             `json:"kind,omitempty"`
-	Scope               PlanSlotScope      `json:"scope,omitempty"`
-	Code                string             `json:"code,omitempty"`
-	After               []string           `json:"after,omitempty"`
-	Uses                map[string]string  `json:"uses,omitempty"`
-	OnUpstreamFailure   OnUpstreamFailure  `json:"on_upstream_failure,omitempty"`
-	GPUs                int                `json:"gpus,omitempty"`
-	GPUMemoryMiB        int64              `json:"gpu_memory_mib,omitempty"`
-	Nodes               []string           `json:"nodes,omitempty"`
-	Command             []string           `json:"command"`
-	Env                 map[string]string  `json:"env,omitempty"`
-	VenvPath            string             `json:"venv_path,omitempty"`
-	StallTimeoutSeconds int64              `json:"stall_timeout_seconds,omitempty"`
-	ResultFiles         []string           `json:"result_files,omitempty"`
-	Artifacts           []PlanArtifactSpec `json:"artifacts,omitempty"`
+	AllowUnsuccessfulInputs bool               `json:"allow_unsuccessful_inputs,omitempty" yaml:"allow_unsuccessful_inputs,omitempty"`
+	Priority                *int               `json:"priority,omitempty" yaml:"priority,omitempty"`
+	Name                    string             `json:"name"`
+	Kind                    string             `json:"kind,omitempty"`
+	Scope                   PlanSlotScope      `json:"scope,omitempty"`
+	Code                    string             `json:"code,omitempty"`
+	After                   []string           `json:"after,omitempty"`
+	Uses                    map[string]string  `json:"uses,omitempty"`
+	OnUpstreamFailure       OnUpstreamFailure  `json:"on_upstream_failure,omitempty"`
+	GPUs                    int                `json:"gpus,omitempty"`
+	GPUMemoryMiB            int64              `json:"gpu_memory_mib,omitempty"`
+	Nodes                   []string           `json:"nodes,omitempty"`
+	Command                 []string           `json:"command"`
+	Env                     map[string]string  `json:"env,omitempty"`
+	VenvPath                string             `json:"venv_path,omitempty"`
+	StallTimeoutSeconds     int64              `json:"stall_timeout_seconds,omitempty"`
+	ResultFiles             []string           `json:"result_files,omitempty"`
+	Artifacts               []PlanArtifactSpec `json:"artifacts,omitempty"`
 }
 
 func (s PlanStepSpec) EffectiveScope() PlanSlotScope {
@@ -84,12 +87,20 @@ func (s PlanSchedulingSpec) ShouldReuseCompleted() bool {
 	return *s.ReuseCompleted
 }
 
+// PlanStepResourceOverride distinguishes explicit CPU or exclusive execution from inheritance.
+type PlanStepResourceOverride struct {
+	GPUs         *int      `json:"gpus,omitempty" yaml:"gpus,omitempty"`
+	GPUMemoryMiB *int64    `json:"gpu_memory_mib,omitempty" yaml:"gpu_memory_mib,omitempty"`
+	Nodes        *[]string `json:"nodes,omitempty" yaml:"nodes,omitempty"`
+}
+
 // PlanArmSpec labels an existing Variant's code with plan-only scalar vars and per-step extra argv.
 type PlanArmSpec struct {
-	Name      string              `json:"name"`
-	Code      string              `json:"code"`
-	Vars      map[string]any      `json:"vars,omitempty"`
-	ExtraArgs map[string][]string `json:"extra_args,omitempty"`
+	Steps     map[string]PlanStepResourceOverride `json:"steps,omitempty" yaml:"steps,omitempty"`
+	Name      string                              `json:"name"`
+	Code      string                              `json:"code"`
+	Vars      map[string]any                      `json:"vars,omitempty"`
+	ExtraArgs map[string][]string                 `json:"extra_args,omitempty"`
 }
 
 type PlanSpec struct {
@@ -154,18 +165,44 @@ func ParseAfterDep(expr string) (stepName string, allCells bool, ok bool) {
 	return expr, false, true
 }
 
-// ParseUseRef parses a "uses" value of the form "@<step>:<artifact_name>".
-func ParseUseRef(ref string) (stepName, artifactName string, ok bool) {
-	body, found := strings.CutPrefix(strings.TrimSpace(ref), "@")
-	if !found {
-		return "", "", false
+type UseRefKind string
+
+const (
+	UseRefStep UseRefKind = "step"
+	UseRefRun  UseRefKind = "run"
+)
+
+type UseRef struct {
+	Kind                  UseRefKind
+	Step, RunID, Artifact string
+}
+
+// ParseUseRef keeps the original @step:artifact syntax distinct from run:id:artifact.
+func ParseUseRef(ref string) (UseRef, bool) {
+	ref = strings.TrimSpace(ref)
+	if body, ok := strings.CutPrefix(ref, "run:"); ok {
+		id, name, sep := strings.Cut(body, ":")
+		if !sep || id == "" || strings.ContainsAny(id, " \t\r\n/\\\x00") || strings.Contains(name, ":") || name != strings.TrimSpace(name) || ValidateArtifactName(name) != nil {
+			return UseRef{}, false
+		}
+		return UseRef{Kind: UseRefRun, RunID: id, Artifact: name}, true
 	}
+	body, ok := strings.CutPrefix(ref, "@")
 	step, art, sep := strings.Cut(body, ":")
 	step, art = strings.TrimSpace(step), strings.TrimSpace(art)
-	if !sep || step == "" || art == "" {
-		return "", "", false
+	if !ok || !sep || step == "" || art == "" {
+		return UseRef{}, false
 	}
-	return step, art, true
+	return UseRef{Kind: UseRefStep, Step: step, Artifact: art}, true
+}
+
+// ValidateArtifactName requires a nonblank, slash-separated relative name.
+// Reject ambiguous names instead of cleaning them into a different artifact.
+func ValidateArtifactName(name string) error {
+	if strings.TrimSpace(name) == "" || name == "." || !fs.ValidPath(name) || strings.ContainsAny(name, "\\\x00") {
+		return fmt.Errorf("%w: unsafe artifact name %q", ErrInvalidArgument, name)
+	}
+	return nil
 }
 
 func validateSafeRelPath(p string) error {
@@ -179,12 +216,53 @@ func validateSafeRelPath(p string) error {
 	return nil
 }
 
-func (p PlanSpec) Validate() error {
+const (
+	maxPlanSlots = 10000
+	maxPlanEdges = 100000
+)
+
+// PlanUseFanInError also diagnoses plans saved before scalar aliases were checked.
+func PlanUseFanInError(step, alias, producer string) error {
+	return fmt.Errorf(`%w: plan step %q uses alias %q with multiple producers; use after: ["all(%s)"] and PERILEA_UPSTREAM_MANIFEST`, ErrInvalidArgument, step, alias, producer)
+}
+
+func (p PlanSpec) Validate() error { return p.validate(nil) }
+
+// ResolvePriorities validates a new submission and freezes defaults on a private
+// copy. Do not call this when recovering a plan written before step priorities.
+func (p *PlanSpec) ResolvePriorities() error {
+	depths := make(map[string]int, len(p.Steps))
+	if err := p.validate(depths); err != nil {
+		return err
+	}
+	p.Steps = slices.Clone(p.Steps)
+	for i, step := range p.Steps {
+		if step.Priority == nil {
+			v := min(depths[step.Name], 50)
+			p.Steps[i].Priority = &v
+		}
+	}
+	return nil
+}
+
+func (s PlanStepSpec) RunPriority() int {
+	if s.Priority == nil {
+		return DefaultRunPriority
+	}
+	return *s.Priority
+}
+
+func (p PlanSpec) validate(depths map[string]int) error {
 	if strings.TrimSpace(p.Experiment) == "" {
 		return fmt.Errorf("%w: plan experiment is required", ErrInvalidArgument)
 	}
 	if len(p.Steps) == 0 {
 		return fmt.Errorf("%w: plan requires at least one step", ErrInvalidArgument)
+	}
+	for _, node := range p.Scheduling.Nodes {
+		if strings.TrimSpace(node) == "" {
+			return fmt.Errorf("%w: scheduling.nodes contains an empty node name", ErrInvalidArgument)
+		}
 	}
 	if p.Scheduling.MaxRetries < 0 {
 		return fmt.Errorf("%w: max_retries must be nonnegative", ErrInvalidArgument)
@@ -254,14 +332,11 @@ func (p PlanSpec) Validate() error {
 		if !step.EffectiveOnUpstreamFailure().Valid() {
 			return fmt.Errorf("%w: step %q has invalid on_upstream_failure %q", ErrInvalidArgument, step.Name, step.OnUpstreamFailure)
 		}
-		if step.GPUs < 0 {
-			return fmt.Errorf("%w: step %q gpus must be nonnegative", ErrInvalidArgument, step.Name)
+		if step.Priority != nil && (*step.Priority < 0 || *step.Priority > 99) {
+			return fmt.Errorf("%w: step %q priority must be 0 through 99", ErrInvalidArgument, step.Name)
 		}
-		if step.GPUMemoryMiB < 0 {
-			return fmt.Errorf("%w: step %q gpu_memory_mib must be nonnegative", ErrInvalidArgument, step.Name)
-		}
-		if step.GPUMemoryMiB > 0 && step.GPUs == 0 {
-			return fmt.Errorf("%w: step %q gpu_memory_mib requires gpus >= 1", ErrInvalidArgument, step.Name)
+		if err := step.validateResources(); err != nil {
+			return err
 		}
 		if step.StallTimeoutSeconds < 0 {
 			return fmt.Errorf("%w: step %q stall_timeout_seconds must be nonnegative", ErrInvalidArgument, step.Name)
@@ -281,8 +356,8 @@ func (p PlanSpec) Validate() error {
 		}
 		artifactNames := make(map[string]bool, len(step.Artifacts))
 		for _, art := range step.Artifacts {
-			if strings.TrimSpace(art.Name) == "" {
-				return fmt.Errorf("%w: step %q artifact name is required", ErrInvalidArgument, step.Name)
+			if err := ValidateArtifactName(art.Name); err != nil {
+				return fmt.Errorf("step %q: %w", step.Name, err)
 			}
 			if artifactNames[art.Name] {
 				return fmt.Errorf("%w: step %q has duplicate artifact name %q", ErrInvalidArgument, step.Name, art.Name)
@@ -301,28 +376,60 @@ func (p PlanSpec) Validate() error {
 		return err
 	}
 
+	// Bound products before expansion, including across Named Arms.
+	cells := len(p.Variants) + len(p.Arms)
+	if hasMatrixStep {
+		for _, axis := range p.Matrix {
+			if cells > maxPlanSlots/len(axis) {
+				return fmt.Errorf("%w: plan exceeds %d slots", ErrInvalidArgument, maxPlanSlots)
+			}
+			cells *= len(axis)
+		}
+	}
+	width := func(step PlanStepSpec) int {
+		if step.EffectiveScope() == PlanSlotScopePlan {
+			return 1
+		}
+		return cells
+	}
+	remaining := maxPlanSlots
+	for _, step := range p.Steps {
+		if width(step) > remaining {
+			return fmt.Errorf("%w: plan exceeds %d slots", ErrInvalidArgument, maxPlanSlots)
+		}
+		remaining -= width(step)
+	}
+	edgesLeft := maxPlanEdges
 	// Validate step references and check DAG acyclicity.
 	deps := make(map[string][]string, len(p.Steps))
 	for _, step := range p.Steps {
 		scope := step.EffectiveScope()
+		// After edges form a set. An all-cells dependency subsumes a same-cell one.
+		after := make(map[string]bool)
 		for _, afterExpr := range step.After {
 			depStep, allCells, ok := ParseAfterDep(afterExpr)
 			if !ok {
 				return fmt.Errorf("%w: step %q has invalid after %q", ErrInvalidArgument, step.Name, afterExpr)
 			}
-			target, exists := stepMap[depStep]
+			_, exists := stepMap[depStep]
 			if !exists {
 				return fmt.Errorf("%w: step %q depends on unknown step %q", ErrInvalidArgument, step.Name, depStep)
 			}
 			if depStep == step.Name {
 				return fmt.Errorf("%w: step %q cannot depend on itself", ErrInvalidArgument, step.Name)
 			}
-			if scope == PlanSlotScopeMatrix && target.EffectiveScope() == PlanSlotScopePlan && !allCells {
-				// Allowed: a matrix step may wait on a plan-scoped step.
+			after[depStep] = after[depStep] || allCells
+		}
+		for producer, all := range after {
+			sources := 1
+			if all || scope == PlanSlotScopePlan {
+				sources = width(stepMap[producer])
 			}
-			if !slices.Contains(deps[step.Name], depStep) {
-				deps[step.Name] = append(deps[step.Name], depStep)
+			if sources > edgesLeft/width(step) {
+				return fmt.Errorf("%w: plan exceeds %d dependency edges", ErrInvalidArgument, maxPlanEdges)
 			}
+			edgesLeft -= sources * width(step)
+			deps[step.Name] = append(deps[step.Name], producer)
 		}
 		if err := ValidateEnvNames("ref", slices.Collect(maps.Keys(step.Uses))); err != nil {
 			return fmt.Errorf("step %q: %w", step.Name, err)
@@ -331,18 +438,31 @@ func (p PlanSpec) Validate() error {
 			if strings.TrimSpace(alias) == "" || strings.ContainsAny(alias, "=\x00") {
 				return fmt.Errorf("%w: step %q has invalid uses alias %q", ErrInvalidArgument, step.Name, alias)
 			}
-			depStep, _, ok := ParseUseRef(ref)
+			use, ok := ParseUseRef(ref)
 			if !ok {
 				return fmt.Errorf("%w: step %q has invalid uses ref %q", ErrInvalidArgument, step.Name, ref)
 			}
+			// Each distinct scalar alias adds one edge per consuming slot.
+			if width(step) > edgesLeft {
+				return fmt.Errorf("%w: plan exceeds %d dependency edges", ErrInvalidArgument, maxPlanEdges)
+			}
+			edgesLeft -= width(step)
+			if use.Kind == UseRefRun {
+				continue
+			}
+			depStep := use.Step
 			if _, exists := stepMap[depStep]; !exists {
 				return fmt.Errorf("%w: step %q uses unknown step %q", ErrInvalidArgument, step.Name, depStep)
 			}
 			if depStep == step.Name {
 				return fmt.Errorf("%w: step %q cannot use artifact from itself", ErrInvalidArgument, step.Name)
 			}
-			if !slices.Contains(deps[step.Name], depStep) {
+			if scope == PlanSlotScopePlan && width(stepMap[depStep]) > 1 {
+				return PlanUseFanInError(step.Name, alias, depStep)
+			}
+			if _, seen := after[depStep]; !seen {
 				deps[step.Name] = append(deps[step.Name], depStep)
+				after[depStep] = false
 			}
 		}
 	}
@@ -360,6 +480,9 @@ func (p PlanSpec) Validate() error {
 				if err := visit(dep); err != nil {
 					return err
 				}
+			}
+			if depths != nil {
+				depths[name] = max(depths[name], depths[dep]+1)
 			}
 		}
 		color[name] = 2
@@ -380,8 +503,43 @@ func (p PlanSpec) Validate() error {
 	return nil
 }
 
+func (step PlanStepSpec) validateResources() error {
+	if step.GPUs < 0 {
+		return fmt.Errorf("%w: step %q gpus must be nonnegative", ErrInvalidArgument, step.Name)
+	}
+	if step.GPUMemoryMiB < 0 {
+		return fmt.Errorf("%w: step %q gpu_memory_mib must be nonnegative", ErrInvalidArgument, step.Name)
+	}
+	if step.GPUMemoryMiB > 0 && step.GPUs == 0 {
+		return fmt.Errorf("%w: step %q gpu_memory_mib requires gpus >= 1", ErrInvalidArgument, step.Name)
+	}
+	for _, node := range step.Nodes {
+		if strings.TrimSpace(node) == "" {
+			return fmt.Errorf("%w: step %q contains an empty node name", ErrInvalidArgument, step.Name)
+		}
+	}
+	return nil
+}
+
+func (p PlanSpec) HasArmResources() bool {
+	return slices.ContainsFunc(p.Arms, func(arm PlanArmSpec) bool { return len(arm.Steps) > 0 })
+}
+
+// ExecutionKey ignores labels and placement, including empty argv extensions.
+func (arm PlanArmSpec) ExecutionKey() (string, error) {
+	inputs := PlanArmSpec{Code: arm.Code, Vars: arm.Vars, ExtraArgs: make(map[string][]string)}
+	for name, args := range arm.ExtraArgs {
+		if len(args) > 0 {
+			inputs.ExtraArgs[name] = args
+		}
+	}
+	return CanonicalDigest(inputs)
+}
+
 func (p PlanSpec) validateArms(steps map[string]PlanStepSpec) error {
 	seen := make(map[string]bool, len(p.Arms))
+	byInputs := make(map[string]PlanArmSpec)
+	resources := p.HasArmResources()
 	for _, arm := range p.Arms {
 		if strings.TrimSpace(arm.Name) == "" {
 			return fmt.Errorf("%w: arm name is required", ErrInvalidArgument)
@@ -401,9 +559,46 @@ func (p PlanSpec) validateArms(steps map[string]PlanStepSpec) error {
 				return fmt.Errorf("%w: arm %q vars key %q collides with matrix axis", ErrInvalidArgument, arm.Name, key)
 			}
 			switch value.(type) {
-			case string, bool, json.Number, float32, float64, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+			case json.Number, float32, float64:
+				if _, err := CanonicalJSON(value); err != nil {
+					return fmt.Errorf("%w: arm %q vars[%q]: %v", ErrInvalidArgument, arm.Name, key, err)
+				}
+			case string, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
 			default:
 				return fmt.Errorf("%w: arm %q vars[%q] must be a string, number, or boolean", ErrInvalidArgument, arm.Name, key)
+			}
+		}
+		if resources {
+			for name := range arm.Steps {
+				step, known := steps[name]
+				if !known || strings.ContainsAny(name, "*?[]") {
+					return fmt.Errorf("%w: arm %q names unknown or wildcard step %q", ErrInvalidArgument, arm.Name, name)
+				}
+				if step.EffectiveScope() == PlanSlotScopePlan {
+					return fmt.Errorf("%w: arm %q cannot override plan-scoped step %q", ErrInvalidArgument, arm.Name, name)
+				}
+				if _, err := EffectiveStep(SavedPlanSpec{PlanSpec: p}, PlanSlot{StepName: name, VariantKey: PlanArmVariantKey(arm.Name)}); err != nil {
+					return fmt.Errorf("arm %q: %w", arm.Name, err)
+				}
+			}
+			key, err := arm.ExecutionKey()
+			if err != nil {
+				return err
+			}
+			if other, found := byInputs[key]; found {
+				a, err := CanonicalDigest(arm.Steps)
+				if err != nil {
+					return err
+				}
+				b, err := CanonicalDigest(other.Steps)
+				if err != nil {
+					return err
+				}
+				if a != b {
+					return fmt.Errorf("%w: arms %q and %q differ only in placement; add an explicit vars axis such as topology: ddp2", ErrInvalidArgument, other.Name, arm.Name)
+				}
+			} else {
+				byInputs[key] = arm
 			}
 		}
 		for stepName := range arm.ExtraArgs {
@@ -471,7 +666,18 @@ func (r PlanResearchSpec) Validate() error {
 			return fmt.Errorf("%w: research side_effect_metrics entry cannot be empty", ErrInvalidArgument)
 		}
 	}
+	for metric, direction := range r.MetricDirections {
+		if strings.TrimSpace(metric) == "" || (direction != MetricDirectionHigherIsBetter && direction != MetricDirectionLowerIsBetter) {
+			return fmt.Errorf("%w: invalid research metric_directions[%q] = %q", ErrInvalidArgument, metric, direction)
+		}
+	}
 	for i, c := range r.AcceptanceCriteria {
+		if math.IsNaN(c.Threshold) || math.IsInf(c.Threshold, 0) {
+			return fmt.Errorf("%w: research acceptance_criteria[%d] threshold must be finite", ErrInvalidArgument, i)
+		}
+		if dir := r.MetricDirections[c.Metric]; dir != "" && c.Comparator.Direction() != "" && c.Comparator.Direction() != dir {
+			return fmt.Errorf("%w: research metric_directions[%q] contradicts acceptance_criteria[%d] comparator %q", ErrInvalidArgument, c.Metric, i, c.Comparator)
+		}
 		if strings.TrimSpace(c.Metric) == "" {
 			return fmt.Errorf("%w: research acceptance_criteria[%d] metric is required", ErrInvalidArgument, i)
 		}

@@ -55,6 +55,7 @@ type datasetReadyMarker struct {
 type datasetStaging struct {
 	linkDest  string
 	verifying bool
+	mismatch  fs.FileInfo // Identity of the failed attempt, for the next Prepare.
 }
 
 type readyVersion struct {
@@ -227,7 +228,30 @@ func (c *DatasetCache) List() ([]Generation, error) {
 	return generations, nil
 }
 
-func (c *DatasetCache) Prepare(name, hash string) (state DatasetState, err error) {
+func (c *DatasetCache) Prepare(name, hash string) (DatasetState, error) {
+	state, cleanup, err := c.PrepareDeferred(name, hash)
+	if cleanupErr := cleanup(); cleanupErr != nil {
+		return DatasetState{}, errors.Join(err, cleanupErr)
+	}
+	return state, err
+}
+
+// PrepareDeferred detaches obsolete trees before making staging available.
+// Call cleanup after releasing the dataset reservation lock, even on error.
+func (c *DatasetCache) PrepareDeferred(name, hash string) (state DatasetState, cleanup func() error, err error) {
+	var deleting []string
+	state, err = c.prepare(name, hash, &deleting)
+	cleanup = sync.OnceValue(func() error {
+		var cleanupErr error
+		for _, path := range deleting {
+			cleanupErr = errors.Join(cleanupErr, c.finishDatasetDeletion(path, removeGeneratedTree))
+		}
+		return cleanupErr
+	})
+	return state, cleanup, err
+}
+
+func (c *DatasetCache) prepare(name, hash string, deleting *[]string) (DatasetState, error) {
 	genPath, err := c.generationPath(name, hash)
 	if err != nil {
 		return DatasetState{}, err
@@ -235,16 +259,8 @@ func (c *DatasetCache) Prepare(name, hash string) (state DatasetState, err error
 	dir := filepath.Dir(genPath)
 	stagingPath := filepath.Join(dir, datasetIncomingPrefix+hash)
 
-	var deleting string
 	c.mu.Lock()
-	defer func() {
-		c.mu.Unlock()
-		if deleting != "" {
-			if cleanupErr := c.finishDatasetDeletion(deleting, removeGeneratedTree); cleanupErr != nil {
-				state, err = DatasetState{}, errors.Join(err, cleanupErr)
-			}
-		}
-	}()
+	defer c.mu.Unlock()
 	generation, err := c.readDatasetGeneration(genPath, name, hash)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return DatasetState{}, err
@@ -275,12 +291,28 @@ func (c *DatasetCache) Prepare(name, hash string) (state DatasetState, err error
 				return DatasetState{}, err
 			}
 		} else {
-			if deleting, err = c.detachDatasetTree(genPath, hash); err != nil {
+			path, err := c.detachDatasetTree(genPath, hash)
+			if err != nil {
 				return DatasetState{}, err
+			}
+			if path != "" {
+				*deleting = append(*deleting, path)
 			}
 		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return DatasetState{}, err
+	}
+	// Keep a failed attempt available to a direct Commit retry. A new transfer
+	// must start clean: rsync of a file list will never remove stray entries.
+	if failed := c.staging[stagingPath].mismatch; failed != nil && stageInfo != nil && os.SameFile(failed, stageInfo) {
+		path, err := c.detachDatasetTree(stagingPath, hash)
+		if err != nil {
+			return DatasetState{}, err
+		}
+		if path != "" {
+			*deleting = append(*deleting, path)
+		}
+		delete(c.staging, stagingPath)
 	}
 	if err := os.MkdirAll(stagingPath, 0o700); err != nil {
 		return DatasetState{}, err
@@ -337,7 +369,13 @@ func (c *DatasetCache) Commit(ctx context.Context, name, hash string, expect Dat
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	stage.verifying = false
+	if mismatch != "" {
+		stage.mismatch = info
+	}
 	c.staging[stagingPath] = stage
+	if current, statErr := os.Lstat(stagingPath); statErr != nil || !os.SameFile(info, current) {
+		return DatasetState{}, fmt.Errorf("%w: staging changed during verification", domain.ErrConflict)
+	}
 	if err != nil {
 		return DatasetState{State: "failed", ErrorKind: "io", Error: err.Error()}, nil
 	}

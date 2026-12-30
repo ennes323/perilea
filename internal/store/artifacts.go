@@ -15,7 +15,10 @@ const artifactColumns = "id, run_id, name, sha256, size_bytes, pinned, created_a
 const artifactLocationColumns = "id, artifact_id, location_kind, node_id, abs_path, state, updated_at"
 
 func (s *Store) UpsertArtifact(ctx context.Context, art domain.Artifact) (domain.Artifact, error) {
-	if err := validateArtifact(art); err != nil {
+	if err := validateArtifactMetadata(art); err != nil {
+		return domain.Artifact{}, err
+	}
+	if err := validateLedgerPath("artifact", art.Name); err != nil {
 		return domain.Artifact{}, err
 	}
 
@@ -31,7 +34,7 @@ func (s *Store) UpsertArtifact(ctx context.Context, art domain.Artifact) (domain
 	return saved, nil
 }
 
-func validateArtifact(art domain.Artifact) error {
+func validateArtifactMetadata(art domain.Artifact) error {
 	if art.RunID == "" || art.Name == "" || art.SHA256 == "" || art.SizeBytes < 0 {
 		return fmt.Errorf("%w: artifact run, name, hash, and nonnegative size are required", domain.ErrInvalidArgument)
 	}
@@ -60,11 +63,6 @@ func upsertArtifact(ctx context.Context, tx *Tx, art domain.Artifact) (domain.Ar
 	return scanArtifact(tx.QueryRowContext(ctx, `
 		INSERT INTO artifacts (`+artifactColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING `+artifactColumns,
 		art.ID, art.RunID, art.Name, art.SHA256, art.SizeBytes, art.Pinned, formatTime(art.CreatedAt)))
-}
-
-func (s *Store) GetArtifactByID(ctx context.Context, id string) (domain.Artifact, error) {
-	art, err := scanArtifact(s.reader.QueryRowContext(ctx, "SELECT "+artifactColumns+" FROM artifacts WHERE id = ?", id))
-	return art, mapLookupError(err, "artifact", id)
 }
 
 func (s *Store) GetArtifactByRunAndName(ctx context.Context, runID, name string) (domain.Artifact, error) {
@@ -116,13 +114,17 @@ func countPinLocations(ctx context.Context, tx *Tx, artifactID string) (total, p
 // The artifact must have a file on the Hub or a local node, because a remote node can go away.
 func pinJudgedArtifact(ctx context.Context, tx *Tx, experimentID string, ref domain.ArtifactRef, hasFile func(string, int64) bool) (domain.PinnedArtifact, error) {
 	var id, sha, owner string
+	var rehearsal bool
 	var size int64
 	target := ref.RunID + ":" + ref.Name
 	err := tx.QueryRowContext(ctx, `
-		SELECT a.id, a.sha256, a.size_bytes, r.experiment_id FROM artifacts a JOIN runs r ON r.id = a.run_id
-		WHERE a.run_id = ? AND a.name = ?`, ref.RunID, ref.Name).Scan(&id, &sha, &size, &owner)
+		SELECT a.id, a.sha256, a.size_bytes, r.experiment_id, (r.scope='scratch' AND r.created_by_plan_id IS NOT NULL) FROM artifacts a JOIN runs r ON r.id = a.run_id
+		WHERE a.run_id = ? AND a.name = ?`, ref.RunID, ref.Name).Scan(&id, &sha, &size, &owner, &rehearsal)
 	if err != nil {
 		return domain.PinnedArtifact{}, mapLookupError(err, "artifact", target)
+	}
+	if rehearsal {
+		return domain.PinnedArtifact{}, fmt.Errorf("%w: cannot adopt a scratch DAG artifact", domain.ErrPrecondition)
 	}
 	if owner != experimentID {
 		return domain.PinnedArtifact{}, fmt.Errorf("%w: run %s of artifact %s does not belong to the experiment of the judgment",
@@ -148,15 +150,11 @@ func pinJudgedArtifact(ctx context.Context, tx *Tx, experimentID string, ref dom
 	return domain.PinnedArtifact{ArtifactRef: ref, SHA256: sha}, err
 }
 
-func (s *Store) ListArtifactsByExperiment(ctx context.Context, experimentID string) ([]domain.Artifact, error) {
-	return queryList(ctx, s.reader, scanArtifact, "SELECT "+qualifiedColumns("a", artifactColumns)+`
-		FROM artifacts a JOIN runs r ON r.id = a.run_id
-		WHERE r.experiment_id = ? ORDER BY a.created_at DESC, a.id`, experimentID)
-}
-
 func (s *Store) ListArtifactsByRun(ctx context.Context, runID string) ([]domain.Artifact, error) {
-	return queryList(ctx, s.reader, scanArtifact,
-		"SELECT "+artifactColumns+" FROM artifacts WHERE run_id = ? ORDER BY name", runID)
+	return readLedger(ctx, s, func(tx *sql.Tx, _ bool) ([]domain.Artifact, error) {
+		return queryList(ctx, tx, scanArtifact,
+			"SELECT "+artifactColumns+" FROM artifacts WHERE run_id = ? ORDER BY name", runID)
+	})
 }
 
 // ListArtifactsByRunIDs groups artifacts by run, in name order within each run.
@@ -187,6 +185,37 @@ const artifactsByRunIDsSQL = "SELECT " + artifactColumns +
 const locationsByArtifactIDsSQL = "SELECT " + artifactLocationColumns +
 	" FROM artifact_locations WHERE artifact_id IN (SELECT value FROM json_each(?)) ORDER BY artifact_id, id"
 
+// Keep each joined run projection paired with its scanner. The summary is
+// shared by GC and node inspection, which repeat the run for every artifact.
+type artifactRunProjection struct {
+	columns string
+	scan    func(rowScanner) (domain.Run, error)
+}
+
+var summaryArtifactRun = artifactRunProjection{
+	`r.id, r.experiment_id, r.variant_id, r.created_by_plan_id, r.scope, r.step_name,
+ r.node_id, r.status, r.superseded_by, r.created_at, r.ended_at`,
+	scanArtifactRunSummary,
+}
+
+func scanArtifactRunSummary(row rowScanner) (domain.Run, error) {
+	var r domain.Run
+	var variant, plan, node, superseded, ended sql.NullString
+	var created string
+	if err := row.Scan(&r.ID, &r.ExperimentID, &variant, &plan, &r.Scope, &r.StepName,
+		&node, &r.Status, &superseded, &created, &ended); err != nil {
+		return domain.Run{}, err
+	}
+	r.VariantID, r.CreatedByPlanID, r.NodeID, r.SupersededBy = variant.String, plan.String, node.String, superseded.String
+	var err error
+	r.CreatedAt, err = time.Parse(time.RFC3339Nano, created)
+	if err != nil {
+		return domain.Run{}, fmt.Errorf("parse created_at: %w", err)
+	}
+	r.EndedAt, err = parseOptionalTime("ended_at", ended)
+	return r, err
+}
+
 type NodeArtifactRecord struct {
 	Artifact                     domain.Artifact
 	Run                          domain.Run
@@ -194,52 +223,60 @@ type NodeArtifactRecord struct {
 	ReferencedByActiveDownstream bool
 }
 
-func (s *Store) ListNodeArtifacts(ctx context.Context, nodeID string) ([]NodeArtifactRecord, error) {
-	// Read the dependencies and locations from the same ledger snapshot.
-	tx, err := s.reader.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-
-	records, err := queryList(ctx, tx, scanNodeArtifactRecord, nodeArtifactsSQL, nodeID)
-	if err != nil || len(records) == 0 {
-		return nil, err
-	}
-	locations, err := queryList(ctx, tx, scanArtifactLocation, nodeArtifactLocationsSQL, nodeID)
-	if err != nil {
-		return nil, err
-	}
-	byArtifact := groupArtifactLocations(locations)
-	for i := range records {
-		records[i].Locations = byArtifact[records[i].Artifact.ID]
-	}
-	return records, nil
+// ListNodeArtifactSummaries returns artifacts produced or held by the node,
+// with all their locations, in creation time and ID order.
+// Run contains only ID, ExperimentID, VariantID, CreatedByPlanID,
+// Scope, StepName, NodeID, Status, SupersededBy, CreatedAt and EndedAt.
+func (s *Store) ListNodeArtifactSummaries(ctx context.Context, nodeID string) ([]NodeArtifactRecord, error) {
+	return readLedger(ctx, s, func(tx *sql.Tx, v4 bool) ([]NodeArtifactRecord, error) {
+		query := summaryArtifactRun.nodeArtifactsSQL()
+		if v4 {
+			query = summaryArtifactRun.nodeArtifactsWithInputsSQL(externalInputSQL)
+		}
+		records, err := queryList(ctx, tx, summaryArtifactRun.scanNodeArtifactRecord, query, nodeID)
+		if err != nil || len(records) == 0 {
+			return nil, err
+		}
+		locations, err := queryList(ctx, tx, scanArtifactLocation, nodeArtifactLocationsSQL, nodeID)
+		if err != nil {
+			return nil, err
+		}
+		byArtifact := groupArtifactLocations(locations)
+		for i := range records {
+			records[i].Locations = byArtifact[records[i].Artifact.ID]
+		}
+		return records, nil
+	})
 }
 
 const deleteNodeWorkerLocationsSQL = `UPDATE artifact_locations SET state = 'deleted', updated_at = ?
 	WHERE location_kind = 'worker' AND node_id = ? AND state = 'present'`
 
+// Bind the same node to both indexed branches. IN keeps each outer lookup
+// keyed by artifact ID, including when the producer also holds a copy.
+const nodeArtifactIDsSQL = `(
+	SELECT a.id FROM runs r JOIN artifacts a ON a.run_id = r.id WHERE r.node_id = ?1
+	UNION
+	SELECT l.artifact_id FROM artifact_locations l INDEXED BY idx_artifact_loc_node_state
+	WHERE l.location_kind = 'worker' AND l.node_id = ?1 AND l.state IN ('present', 'deleting')
+)`
+
 // CROSS JOIN makes run_deps and plan_slots the outer loops of the reference checks.
-var nodeArtifactsSQL = "SELECT " + qualifiedColumns("a", artifactColumns) + ", " + qualifiedColumns("r", runColumns) + `,
+func (p artifactRunProjection) nodeArtifactsSQL() string { return p.nodeArtifactsWithInputsSQL("") }
+func (p artifactRunProjection) nodeArtifactsWithInputsSQL(external string) string {
+	return "SELECT " + qualifiedColumns("a", artifactColumns) + ", " + p.columns + `,
 	(EXISTS (
 		SELECT 1 FROM run_deps d CROSS JOIN runs r2 ON r2.id = d.run_id
-		WHERE r2.status IN ('queued', 'assigned', 'preparing', 'running')
+		WHERE r2.status IN ` + gcProtectedRunStatuses + `
 		  AND d.depends_on_run_id = a.run_id
 		  AND (d.artifact_name = a.name OR (d.artifact_sha256 != '' AND d.artifact_sha256 = a.sha256))
-	) OR EXISTS (
-		SELECT 1 FROM plan_slot_deps psd
-		JOIN plan_slots s_up ON s_up.id = psd.depends_on_slot_id
-		JOIN plan_slots s_down ON s_down.id = psd.slot_id
-		WHERE s_up.current_run_id = a.run_id AND s_down.status IN ('pending', 'active')
-		  AND psd.artifact_name = a.name
-	))
+	) OR ` + planInputSQL(false) + external + `)
 	FROM artifacts a JOIN runs r ON r.id = a.run_id
-	WHERE r.node_id = ? ORDER BY a.created_at ASC, a.id ASC`
+	WHERE a.id IN ` + nodeArtifactIDsSQL + ` ORDER BY a.created_at ASC, a.id ASC`
+}
 
 var nodeArtifactLocationsSQL = "SELECT " + qualifiedColumns("l", artifactLocationColumns) + `
-	FROM artifact_locations l JOIN artifacts a ON a.id = l.artifact_id JOIN runs r ON r.id = a.run_id
-	WHERE r.node_id = ? ORDER BY l.id`
+	FROM artifact_locations l WHERE l.artifact_id IN ` + nodeArtifactIDsSQL + ` ORDER BY l.id`
 
 func (s *Store) MarkNodeWorkerLocationsDeleted(ctx context.Context, nodeID string) (int64, error) {
 	var count int64
@@ -324,13 +361,15 @@ func (s *Store) ListArtifactLocations(ctx context.Context, artifactID string) ([
 }
 
 func (s *Store) ListArtifactLocationsByRun(ctx context.Context, runID string) (map[string][]domain.ArtifactLocation, error) {
-	locations, err := queryList(ctx, s.reader, scanArtifactLocation, "SELECT "+qualifiedColumns("l", artifactLocationColumns)+`
+	return readLedger(ctx, s, func(tx *sql.Tx, _ bool) (map[string][]domain.ArtifactLocation, error) {
+		locations, err := queryList(ctx, tx, scanArtifactLocation, "SELECT "+qualifiedColumns("l", artifactLocationColumns)+`
 		FROM artifacts a JOIN artifact_locations l ON l.artifact_id = a.id
 		WHERE a.run_id = ? ORDER BY l.id`, runID)
-	if err != nil {
-		return nil, err
-	}
-	return groupArtifactLocations(locations), nil
+		if err != nil {
+			return nil, err
+		}
+		return groupArtifactLocations(locations), nil
+	})
 }
 
 func groupArtifactLocations(locations []domain.ArtifactLocation) map[string][]domain.ArtifactLocation {
@@ -339,24 +378,6 @@ func groupArtifactLocations(locations []domain.ArtifactLocation) map[string][]do
 		byArtifact[location.ArtifactID] = append(byArtifact[location.ArtifactID], location)
 	}
 	return byArtifact
-}
-
-func (s *Store) ListPresentArtifactNamesByRun(ctx context.Context, runID string) (map[string]bool, error) {
-	names, err := queryList(ctx, s.reader, func(row rowScanner) (string, error) {
-		var name string
-		err := row.Scan(&name)
-		return name, err
-	}, `SELECT a.name FROM artifacts a WHERE a.run_id = ? AND EXISTS (
-		SELECT 1 FROM artifact_locations l WHERE l.artifact_id = a.id AND l.state = 'present'
-	)`, runID)
-	if err != nil {
-		return nil, err
-	}
-	present := make(map[string]bool, len(names))
-	for _, name := range names {
-		present[name] = true
-	}
-	return present, nil
 }
 
 func (s *Store) ListArtifactLocationsBySHA(ctx context.Context, sha256 string) ([]domain.ArtifactLocation, error) {
@@ -395,11 +416,11 @@ var locationsBySHAsSQL = "SELECT " + qualifiedColumns("l", artifactLocationColum
 	FROM artifacts a CROSS JOIN artifact_locations l ON l.artifact_id = a.id
 	WHERE a.sha256 IN (SELECT value FROM json_each(?)) ORDER BY l.id`
 
-func scanNodeArtifactRecord(row rowScanner) (NodeArtifactRecord, error) {
+func (p artifactRunProjection) scanNodeArtifactRecord(row rowScanner) (NodeArtifactRecord, error) {
 	var record NodeArtifactRecord
 	artifact, err := scanArtifact(scanFunc(func(artifactDest ...any) error {
 		var err error
-		record.Run, err = scanRun(scanFunc(func(runDest ...any) error {
+		record.Run, err = p.scan(scanFunc(func(runDest ...any) error {
 			return row.Scan(append(append(artifactDest, runDest...), &record.ReferencedByActiveDownstream)...)
 		}))
 		return err

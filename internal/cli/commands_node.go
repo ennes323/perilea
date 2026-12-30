@@ -49,7 +49,7 @@ func (c *hubCLI) nodeCommands() []*cobra.Command {
 		RunE: c.action(func(ctx context.Context, client *transport.HubClient, args []string) (any, error) {
 			artifactPolicy := domain.ArtifactPullPolicy(policy)
 			if !artifactPolicy.Valid() {
-				return nil, fmt.Errorf("invalid --policy %q (expected pull_best, pull_all, pull_pinned, or none)", policy)
+				return nil, invalidArg("invalid --policy %q (expected pull_best, pull_all, pull_pinned, or none)", policy)
 			}
 			return client.ManageNode(ctx, transport.ManageNodeRequest{
 				Action: transport.NodeActionTeardown, Name: args[0], ArtifactPolicy: artifactPolicy,
@@ -66,10 +66,10 @@ func (c *hubCLI) nodeCommands() []*cobra.Command {
 		RunE: c.hubAction(func(cmd *cobra.Command, client *transport.HubClient, args []string) (any, error) {
 			ctx := cmd.Context()
 			if upgradeAll && len(args) > 0 {
-				return nil, fmt.Errorf("cannot specify both a node name and --all")
+				return nil, invalidArg("cannot specify both a node name and --all")
 			}
 			if !upgradeAll && len(args) == 0 {
-				return nil, fmt.Errorf("provide a node name or --all")
+				return nil, invalidArg("provide a node name or --all")
 			}
 			if !upgradeAll {
 				return client.ManageNode(ctx, transport.ManageNodeRequest{
@@ -101,6 +101,7 @@ func (c *hubCLI) nodeCommands() []*cobra.Command {
 				if err := c.printResult(cmd.OutOrStdout(), batch); err != nil {
 					return nil, err
 				}
+				cmd.SilenceErrors = c.jsonOutput
 				return nil, errors.Join(failures...)
 			}
 			return batch, nil

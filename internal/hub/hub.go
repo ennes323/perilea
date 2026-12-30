@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"golang.org/x/sync/singleflight"
@@ -70,14 +72,15 @@ type Config struct {
 //
 //	lifecycleMu (R/W) -> reconcileMu (R/W) -> workspaceGate (R)
 //	reconcileMu -> {registry.mu, metadata.mu, envHashMu, prep.mu, collector.mu,
-//	                probeMu, events.mu, ledger writes and transactions}
+//	                probeMu, diagnosticMu, capacityMu, events.mu, ledger writes and transactions}
+//	{diagnosticMu,capacityMu} -> {ledger writes, events.mu}
 //	gcMu -> reconcileMu -> ledger writes
 //	gcMu -> {registry.mu, metadata.mu}
 //	passMu -> reconcileMu (W) -> {workspaceGate (R), registry.mu}
 //	passMu -> {probeMu, collector.mu}
 //	lifecycleMu (R) or passMu -> uploadMu -> {registry.mu, prep.mu, timerMu, transferPipe.changed.L}
 //	  (ensureBaseWeight also awaits a prepare job and may call probeNode on explicit sync under uploadMu)
-//	lifecycleMu (R) -> workspaceGate (W) -> Git workspace close callback -> metadata.mu
+//	lifecycleMu (R) -> Git workspace close callback -> workspaceGate (W) -> metadata.mu
 //	serverMu -> {reconcileMu, collector.mu, prep.mu, relayMu, registry.mu, store.Close} during shutdown
 //
 // Snapshot creation holds lifecycleMu (R) and releases snapshotMu before
@@ -89,11 +92,15 @@ type Config struct {
 // snapshotMu, events.mu, evidence.mu, collector.mu and prep.mu. relayMu coordinates
 // relayWG and holds the internal mutex of relays (singleflight.Group).
 type Hub struct {
+	lease     *os.File
 	cfg       Config
 	startedAt time.Time
 	store     *store.Store
 	git       *gitstore.Store
 	blobs     *syncer.BlobCache
+
+	checkpointHashes sync.Map // path -> checkpointHash, revalidated by file version
+	checkpointReads  singleflight.Group
 
 	daemonCtx    context.Context
 	cancelDaemon context.CancelFunc
@@ -109,7 +116,7 @@ type Hub struct {
 	// reading until its ledger rows and Git refs exist, and releases it before scheduling.
 	lifecycleMu sync.RWMutex
 	// Take the read side inside reconcileMu for publication and state changes.
-	// Close takes only the write side before Git and never takes reconcileMu.
+	// Close takes only the write side in the Git safety callback and never takes reconcileMu.
 	workspaceGate sync.RWMutex
 
 	snapshotMu sync.Mutex
@@ -133,14 +140,23 @@ type Hub struct {
 	relayWG       sync.WaitGroup
 
 	envHashMu    sync.Mutex
-	envHashCache map[envSource]string
+	envHashCache map[envSource]envHashResult
 
 	passMu sync.Mutex
 
 	reconcileMu      sync.RWMutex
 	bootstrapping    map[string]domain.Node
+	upgrading        map[string]bool // Node IDs, protected by reconcileMu.
 	capacityMu       sync.Mutex
+	capacityPass     atomic.Uint64
+	lastCapacityPass uint64
+	diagnosticMu     sync.Mutex
+	diagnostics      map[diagnosticKey]runDiagnostic
+	missingReports   map[string]string
+	publishFailures  map[string]string // Last failed publication per run, protected by reconcileMu.
 	capacityReasons  map[string]string
+	probeSeq         atomic.Uint64
+	nodeProbeSeq     map[string]uint64 // Last admitted sequence or endpoint fence, under reconcileMu.
 	firstFailAt      map[string]time.Time
 	dispatchAttempts map[string]dispatchRetryState
 	inflightDispatch map[string]*runOperation
@@ -263,6 +279,23 @@ func Open(ctx context.Context, cfg Config) (*Hub, error) {
 	if err := transport.EnsureServiceRoot(home); err != nil {
 		return nil, err
 	}
+	lease, err := os.OpenFile(filepath.Join(home, "hub.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	// Keep the inode in place across owners. Unlinking it would let another
+	// opener lock a different file while this descriptor is still held.
+	defer func() {
+		if lease != nil {
+			_ = lease.Close()
+		}
+	}()
+	if err := syscall.Flock(int(lease.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, fmt.Errorf("%w: another Hub holds %s", domain.ErrConflict, lease.Name())
+		}
+		return nil, fmt.Errorf("acquire hub.lock: %w", err)
+	}
 	for _, dir := range []string{"runs", "blobs", "cache/manifests", "locks", "tmp"} {
 		if err := os.MkdirAll(filepath.Join(home, dir), 0o700); err != nil {
 			return nil, err
@@ -289,10 +322,15 @@ func Open(ctx context.Context, cfg Config) (*Hub, error) {
 		},
 		relayContexts:    make(map[string]*relayContext),
 		bootstrapping:    make(map[string]domain.Node),
-		envHashCache:     make(map[envSource]string),
+		upgrading:        make(map[string]bool),
+		envHashCache:     make(map[envSource]envHashResult),
+		nodeProbeSeq:     make(map[string]uint64),
 		firstFailAt:      make(map[string]time.Time),
 		metadata:         runMetadataStore{home: home, byID: make(map[string]runMetadata)},
 		dispatchAttempts: make(map[string]dispatchRetryState),
+		diagnostics:      make(map[diagnosticKey]runDiagnostic),
+		missingReports:   make(map[string]string),
+		publishFailures:  make(map[string]string),
 		scheduleCh:       make(chan struct{}, 1),
 		probeTargets:     make(map[string]bool),
 		probeAfter:       make(map[string]time.Time),
@@ -307,13 +345,20 @@ func Open(ctx context.Context, cfg Config) (*Hub, error) {
 		collector:        outputCollector{runs: make(map[string]*pendingRunOutputs)},
 		evidence:         evidenceCache{byID: make(map[string]domain.CompareEvidence)},
 	}
+	if err := h.repairVariantRefs(ctx); err != nil {
+		var repairErr *gitstore.VariantRefRepairError
+		if !errors.As(err, &repairErr) || ctx.Err() != nil {
+			cancelDaemon()
+			return nil, errors.Join(err, ledger.Close())
+		}
+		slog.Warn("variant ref repair incomplete; backups unavailable until repaired", "error", err)
+	}
 	h.prep = newPrepareCoordinator(h)
+	h.lease, lease = lease, nil
 	return h, nil
 }
 
-func (h *Hub) SocketPath() string        { return filepath.Join(h.cfg.HubHome, "hub.sock") }
-func (h *Hub) Store() *store.Store       { return h.store }
-func (h *Hub) GitStore() *gitstore.Store { return h.git }
+func (h *Hub) SocketPath() string { return filepath.Join(h.cfg.HubHome, "hub.sock") }
 
 func getRunsMap(ctx context.Context, st *store.Store, ids []string, cache *briefCache) (map[string]domain.Run, error) {
 	if len(ids) == 0 {
@@ -351,10 +396,6 @@ func getRunsMap(ctx context.Context, st *store.Store, ids []string, cache *brief
 	return cache.runs, nil
 }
 
-func (h *Hub) runMetadataPath(runID string) string {
-	return h.metadata.path(runID)
-}
-
 func (h *Hub) saveRunMetadata(runID string, meta runMetadata) error {
 	return h.metadata.save(runID, meta)
 }
@@ -364,7 +405,15 @@ func (h *Hub) removeRunMetadata(runID string) error {
 }
 
 func (h *Hub) loadRunMetadata(runID string) (runMetadata, bool, error) {
-	return h.metadata.load(runID)
+	return h.loadRunMetadataCached(runID, true)
+}
+
+func (h *Hub) loadRunMetadataCached(runID string, cache bool) (runMetadata, bool, error) {
+	meta, known, err := h.metadata.loadCached(runID, cache)
+	if err != nil || known {
+		return meta, known, err
+	}
+	return h.legacyRunMetadata(runID)
 }
 
 func writeHubJSON(path string, value any) error {
@@ -411,14 +460,22 @@ func (h *Hub) bulkTransfer(ctx context.Context, node domain.Node, completion boo
 		return err
 	}
 	defer release()
-	// A control reconnect can replace the client before admission.
-	worker, err := h.workerFor(ctx, node)
-	if err != nil {
-		return err
+	// A reconnect can replace the client before admission. Retry lookup
+	// once while holding the queue slot, never replaying the bulk RPC.
+	for range 2 {
+		worker, err := h.workerFor(ctx, node)
+		if err != nil {
+			return err
+		}
+		if !h.registry.beginBulk(node.ID, worker) {
+			continue
+		}
+		defer h.registry.endBulk(worker)
+		return withTransferProgress(ctx, h.cfg.ProbeTimeout, func(ctx context.Context, progress func()) error {
+			return transfer(ctx, worker, progress)
+		})
 	}
-	return withTransferProgress(ctx, h.cfg.ProbeTimeout, func(ctx context.Context, progress func()) error {
-		return transfer(ctx, worker, progress)
-	})
+	return fmt.Errorf("%w: worker connection changed for %s", domain.ErrConflict, node.Name)
 }
 
 func (h *Hub) kick(ids ...string) {
@@ -446,16 +503,11 @@ func (h *Hub) dispatchTimeout() time.Duration {
 	return max(h.cfg.ProbeTimeout, 30*time.Second)
 }
 
-func (h *Hub) StartServer() error {
-	_, err := h.startServer()
-	return err
-}
-
 func (h *Hub) startServer() (*runningServer, error) {
 	h.serverMu.Lock()
 	defer h.serverMu.Unlock()
 
-	if h.closed || h.server != nil {
+	if h.closed || h.daemonCtx.Err() != nil || h.server != nil {
 		return nil, fmt.Errorf("%w: Hub is closed or already serving", domain.ErrConflict)
 	}
 	unix, err := transport.NewUnixServer(h.SocketPath(), transport.NewHubHTTPHandler(h))
@@ -468,6 +520,7 @@ func (h *Hub) startServer() (*runningServer, error) {
 	}
 	h.server = server
 	h.polling.Store(true)
+	slog.Info("hub started", "version", h.cfg.Version, "socket", h.SocketPath())
 
 	go func() {
 		defer close(server.serveDone)
@@ -481,6 +534,18 @@ func (h *Hub) startServer() (*runningServer, error) {
 	}()
 
 	return server, nil
+}
+
+// Restore an unsuccessful wake without spinning on a failing ledger. The next
+// active tick (or a new wake) consumes the union of pending targets.
+func (h *Hub) listProbeNodes(ctx context.Context, targets map[string]bool) ([]domain.Node, error) {
+	nodes, err := h.store.ListNodes(ctx, false)
+	if err != nil && targets != nil {
+		h.probeMu.Lock()
+		maps.Copy(h.probeTargets, targets)
+		h.probeMu.Unlock()
+	}
+	return nodes, err
 }
 
 // Each node has at most one background probe in flight. A wakeup while a
@@ -530,6 +595,11 @@ func (h *Hub) poll(ctx context.Context) {
 			case <-ticker.C:
 				full = tick%3 == 0
 				tick++
+				h.probeMu.Lock()
+				if len(h.probeTargets) > 0 {
+					targets, h.probeTargets = h.probeTargets, make(map[string]bool)
+				}
+				h.probeMu.Unlock()
 			case <-h.scheduleCh:
 				h.probeMu.Lock()
 				targets, h.probeTargets = h.probeTargets, make(map[string]bool)
@@ -538,7 +608,7 @@ func (h *Hub) poll(ctx context.Context) {
 		} else {
 			tick++
 		}
-		nodes, err := h.store.ListNodes(ctx, false)
+		nodes, err := h.listProbeNodes(ctx, targets)
 		if err != nil {
 			if ctx.Err() == nil {
 				slog.Warn("Hub node list failed", "error", err)
@@ -594,7 +664,7 @@ func (h *Hub) candidateProbes(ctx context.Context, nodes []domain.Node, targets 
 		return targets, err
 	}
 	specs := make(planSpecs)
-	plans := make(map[string]domain.Plan)
+	h.preloadSpecs(ctx, runs, specs, true)
 	var probeErr error
 	for _, run := range runs {
 		if err := ctx.Err(); err != nil {
@@ -604,21 +674,13 @@ func (h *Hub) candidateProbes(ctx context.Context, nodes []domain.Node, targets 
 			targets[run.NodeID] = true
 			continue
 		}
-		if id := run.CreatedByPlanID; id != "" && plans[id].ID == "" {
-			plan, err := h.store.GetPlanByID(ctx, id)
-			if err != nil {
-				probeErr = errors.Join(probeErr, fmt.Errorf("select probes for run %s: %w", run.ID, err))
-				continue
-			}
-			plans[id] = plan
-		}
-		meta, err := h.runMetadataForPass(ctx, run, plans[run.CreatedByPlanID], specs)
+		meta, err := h.runMetadataForPass(ctx, run, domain.Plan{}, specs)
 		if err != nil {
 			probeErr = errors.Join(probeErr, fmt.Errorf("select probes for run %s: %w", run.ID, err))
 			continue
 		}
 		for _, node := range nodes {
-			if node.Status != domain.NodeStatusOnline || (run.Scope == domain.RunScopePlan && node.Mode != domain.NodeModeLocal) {
+			if node.Status != domain.NodeStatusOnline || (meta.planScoped && node.Mode != domain.NodeModeLocal) {
 				continue
 			}
 			allowed := meta.AllowedNodes
@@ -643,19 +705,17 @@ func (h *Hub) Serve(ctx context.Context) error {
 	case <-server.serveDone:
 	}
 
-	stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	h.serverMu.Lock()
-	defer h.serverMu.Unlock()
-	if h.server != server {
-		return server.serveErr
-	}
-	return h.shutdownServer(stopCtx)
+	// Use the same admission fence, waiter wakeup and bounded drain as Close.
+	return h.Close()
 }
 
 func (h *Hub) Shutdown(ctx context.Context) error {
 	h.serverMu.Lock()
 	defer h.serverMu.Unlock()
+	if h.server != nil {
+		h.cancelDaemon()
+		h.drainOperations()
+	}
 	return h.shutdownServer(ctx)
 }
 
@@ -670,18 +730,34 @@ func (h *Hub) Close() error {
 	defer cancel()
 	h.cancelDaemon()
 	h.drainOperations()
-	// Synchronize with collection registration before waiting for workers.
-	h.collector.syncRegistration()
+	// The poller, collectors, preparers and relays may need a connection
+	// closed to unblock I/O. Give them one shared grace period before eviction.
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		h.collector.syncRegistration()
+		h.collector.wait()
+		h.prep.Close()
+		h.relayMu.Lock()
+		h.relayMu.Unlock()
+		h.relayWG.Wait()
+	}()
+	// Shutdown joins both the HTTP handlers and the poller. Start the
+	// forced close timer before this join so a stalled probe cannot starve it.
+	closed := make(chan error, 1)
+	force := time.AfterFunc(h.drainLimit, func() { closed <- h.registry.Close() })
 	err := h.shutdownServer(ctx)
-	h.collector.wait()
-	h.prep.Close()
-	// Relays outlive individual callers. Synchronize with the final registration
-	// before closing the clients and ledger they use.
-	h.relayMu.Lock()
-	h.relayMu.Unlock()
-	h.relayWG.Wait()
-	err = errors.Join(err, h.registry.Close())
-	return errors.Join(err, h.store.Close())
+	select {
+	case <-drained:
+	case <-ctx.Done():
+		err = errors.Join(err, ctx.Err())
+	}
+	if force.Stop() {
+		err = errors.Join(err, h.registry.Close())
+	} else {
+		err = errors.Join(err, <-closed)
+	}
+	return errors.Join(err, h.store.Close(), h.lease.Close())
 }
 
 // The scheduler may start another pass after a dispatch returns. Stop the
@@ -754,5 +830,7 @@ func (h *Hub) shutdownServer(ctx context.Context) error {
 		}
 	}
 	h.server = nil
-	return errors.Join(err, server.serveErr)
+	err = errors.Join(err, server.serveErr)
+	slog.Info("hub stopped", "socket", h.SocketPath(), "error", err)
+	return err
 }

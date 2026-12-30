@@ -61,6 +61,10 @@ func resolveRepoPath(ctx context.Context, client experimentReader, experiment, e
 	} else if err != nil {
 		return "", err
 	}
+	// Git already verified the local root and common directory above.
+	if exp.RepoPath == local.toplevel {
+		return "", nil
+	}
 	experimentRepo, err := inspectGitDir(ctx, exp.RepoPath)
 	if errors.Is(err, errOutsideGit) {
 		return "", nil
@@ -116,7 +120,7 @@ func gitPath(ctx context.Context, dir string, args ...string) (string, error) {
 		}
 		return "", err
 	}
-	path := strings.TrimSuffix(strings.TrimSuffix(string(out), "\n"), "\r")
+	path := strings.TrimSuffix(string(out), "\n")
 	if path == "" {
 		return "", fmt.Errorf("git rev-parse %s in %q returned an empty path", strings.Join(args, " "), dir)
 	}

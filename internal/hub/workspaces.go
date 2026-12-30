@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -102,12 +103,33 @@ func (h *Hub) CloseWorkspace(ctx context.Context, req transport.CloseWorkspaceRe
 	if _, err := h.currentVariant(ctx, exp, req.VariantName); err != nil && !errors.Is(err, domain.ErrNotFound) {
 		return response, err
 	}
-	h.workspaceGate.Lock()
-	defer h.workspaceGate.Unlock()
+	// Git first resolves and verifies the worktree and excludes snapshots.
+	// Fence new publications only from the live ledger check through removal.
+	// lifecycleMu still prevents rename, deletion and repository replacement.
+	locked := false
+	defer func() {
+		if locked {
+			h.workspaceGate.Unlock()
+		}
+	}()
 	rec, err := h.git.CloseWorktree(ctx, gitstore.WorktreeCloseOptions{
 		RepoPath: exp.RepoPath, ExperimentName: exp.DisplayName(), VariantName: req.VariantName,
 		DiscardDirty: req.DiscardDirty, DiscardIgnored: req.DiscardIgnored,
-		CheckSafe: func(root string) error { return h.checkWorkspaceRuns(ctx, root) },
+		CheckSafe: func(root string) error {
+			h.workspaceGate.Lock()
+			locked = true
+			current, err := h.workspaceExperiment(ctx, req.ExperimentName)
+			if err != nil {
+				return err
+			}
+			if current.ID != exp.ID || current.RepoPath != exp.RepoPath || current.DisplayName() != exp.DisplayName() {
+				return fmt.Errorf("%w: workspace experiment changed during close", domain.ErrConflict)
+			}
+			if _, err := h.currentVariant(ctx, current, req.VariantName); err != nil && !errors.Is(err, domain.ErrNotFound) {
+				return err
+			}
+			return h.checkWorkspaceRuns(ctx, root)
+		},
 	})
 	if err != nil {
 		return response, err
@@ -171,7 +193,7 @@ func (h *Hub) checkWorkspaceRuns(ctx context.Context, root string) error {
 					return err
 				}
 			}
-			step, err := planStep(saved, run.StepName)
+			step, err := h.effectiveRunStep(ctx, saved, run)
 			if err != nil {
 				return err
 			}
@@ -206,7 +228,7 @@ func (h *Hub) checkWorkspaceRuns(ctx context.Context, root string) error {
 				if err != nil {
 					return err
 				}
-				step, err := planStep(saved, slot.StepName)
+				step, err := domain.EffectiveStep(saved, slot)
 				if err != nil {
 					return err
 				}
@@ -234,14 +256,27 @@ func appendPlanPaths(paths []string, saved domain.SavedPlanSpec, step domain.Pla
 	return paths
 }
 
+// Like command execution, expand matrix values once and leave environment
+// references and unknown keys intact. Never interpret a replacement as a template.
+var workspacePlaceholder = regexp.MustCompile(`\$\{[^{}]*\}|\{[^{}]+\}`)
+
 func checkWorkspacePaths(root, owner string, run domain.Run, paths []string) error {
-	for _, arg := range run.Command {
-		paths = append(paths, arg)
+	for _, raw := range run.Command {
+		arg := workspacePlaceholder.ReplaceAllStringFunc(raw, func(token string) string {
+			if token[0] == '$' {
+				return token
+			}
+			if value, ok := run.MatrixVars[token[1:len(token)-1]]; ok {
+				return fmt.Sprint(value)
+			}
+			return token
+		})
+		paths = appendWorkspacePaths(paths, arg)
 		if _, value, ok := strings.Cut(arg, "="); ok && value != "" {
-			paths = append(paths, value)
+			paths = appendWorkspacePaths(paths, value)
 		}
 		if len(arg) > 2 && arg[0] == '-' && arg[1] != '-' && strings.ContainsRune(arg[2:], filepath.Separator) {
-			paths = append(paths, arg[2:])
+			paths = appendWorkspacePaths(paths, arg[2:])
 		}
 	}
 	var actual map[string]any
@@ -258,7 +293,9 @@ func checkWorkspacePaths(root, owner string, run domain.Run, paths []string) err
 		}
 	}
 	for _, path := range paths {
-		if !strings.ContainsRune(path, filepath.Separator) {
+		// Relative command, environment, interpreter and venv values belong to
+		// the Worker. The Hub process working directory is unrelated to them.
+		if !filepath.IsAbs(path) {
 			continue
 		}
 		touches, err := pathTouchesWorkspace(path, root)
@@ -278,10 +315,16 @@ func workspaceConfigPaths(cfg domain.ExperimentConfig) []string {
 		paths = appendWorkspacePaths(paths, value)
 	}
 	if cfg.EnvSpec != nil {
-		paths = append(paths, cfg.EnvSpec.ProjectPath, cfg.EnvSpec.Python)
+		// ProjectPath is relative to an immutable code tree.
+		paths = append(paths, cfg.EnvSpec.Python)
 	}
 	for _, dataset := range cfg.Datasets {
-		paths = append(paths, dataset.Path, dataset.ManifestPath)
+		manifest := dataset.ManifestPath
+		if manifest != "" && !filepath.IsAbs(manifest) {
+			// Preserve symlinks before ".." for pathTouchesWorkspace.
+			manifest = dataset.Path + string(filepath.Separator) + manifest
+		}
+		paths = append(paths, dataset.Path, manifest)
 	}
 	for _, weight := range cfg.BaseWeights {
 		paths = append(paths, weight.Path)
@@ -311,13 +354,6 @@ func pathTouchesWorkspace(rawPath, canonicalRoot string) (bool, error) {
 	rootInfo, rootErr := os.Lstat(canonicalRoot)
 	if rootErr != nil {
 		rootInfo = nil
-	}
-	if !filepath.IsAbs(rawPath) {
-		cwd, err := os.Getwd()
-		if err != nil {
-			return false, err
-		}
-		rawPath = cwd + sep + rawPath
 	}
 	cur := sep
 	remaining := rawPath

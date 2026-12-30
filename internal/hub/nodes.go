@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -75,6 +76,16 @@ func (h *Hub) registerNode(ctx context.Context, req transport.RegisterNodeReques
 			if err := domain.ValidateRemoteWorkRoot(node.WorkRoot); err != nil {
 				return domain.Node{}, nil, err
 			}
+			// Reject an endpoint change before dialing a different host. The
+			// commit-time check also catches upgrades started during preflight.
+			h.reconcileMu.RLock()
+			if len(h.upgrading) > 0 {
+				err = h.checkNodeRegistrationLocked(ctx, node, false, "")
+			}
+			h.reconcileMu.RUnlock()
+			if err != nil {
+				return domain.Node{}, nil, err
+			}
 			result, preflight, err = h.preflightNode(node)
 		}
 		if err != nil {
@@ -95,13 +106,27 @@ func (h *Hub) registerNode(ctx context.Context, req transport.RegisterNodeReques
 	if err := h.checkNodeRegistrationLocked(ctx, node, node.Mode == domain.NodeModeEphemeral, result.probe.NodeInstanceID); err != nil {
 		return domain.Node{}, nil, err
 	}
-	var err error
+	current, err := h.store.GetNodeByName(ctx, node.Name)
+	if err != nil && !errors.Is(err, domain.ErrNotFound) {
+		return domain.Node{}, nil, err
+	}
+	changed := err == nil && !sameWorkerEndpoint(current, node)
+	if err == nil && !changed {
+		node.GPUs = current.GPUs
+	}
 	node, err = h.store.UpsertNode(ctx, node)
 	if err != nil {
 		return domain.Node{}, nil, err
 	}
 	h.resetProbe(node.ID)
 	defer h.kick(node.ID)
+	// Check the candidate against the previous floor before fencing every
+	// probe already started for the old endpoint, including an A-B-A cycle.
+	admit := preflight != nil && h.admitNodeProbeLocked(node, result, false)
+	if changed {
+		h.nodeProbeSeq[node.ID] = h.probeSeq.Load()
+		delete(h.firstFailAt, node.ID)
+	}
 	if preflight == nil {
 		updated, err := h.reconcileNodeLocked(ctx, node)
 		if err != nil {
@@ -109,19 +134,28 @@ func (h *Hub) registerNode(ctx context.Context, req transport.RegisterNodeReques
 		}
 		return updated, nil, nil
 	}
+	// The node row exists. Finish applying the successful preflight even if the caller disconnects.
+	finalCtx := context.WithoutCancel(ctx)
+	if !admit && h.registry.current(node.ID).matches(node) {
+		if node.Mode == domain.NodeModeEphemeral {
+			err = h.ephemeralBootstrapEvent(finalCtx, node)
+		}
+		return node, preflight, err
+	}
 	active, old := h.registry.installRegistered(node, result.probe.NodeInstanceID, worker)
 	if active == worker {
 		worker = nil
 	} else if active != nil {
 		result.worker = active
+		h.registry.setWorkerProbe(active, result.probeSeq, result.probe)
 	}
 	if old != nil {
-		_ = closeWorker(old.WorkerRPC)
+		h.registry.retire(old)
 	}
-	result.node = node
-	// The node row exists. Finish applying the successful preflight even if the caller disconnects.
-	finalCtx := context.WithoutCancel(ctx)
-	node, err = h.reconcileInlineProbeLocked(finalCtx, result)
+	if admit {
+		result.node = node
+		node, err = h.reconcileInlineProbeLocked(finalCtx, result)
+	}
 	if err == nil && node.Mode == domain.NodeModeEphemeral {
 		err = h.ephemeralBootstrapEvent(finalCtx, node)
 	}
@@ -139,6 +173,8 @@ func (h *Hub) checkNodeRegistrationLocked(ctx context.Context, node domain.Node,
 	case errors.Is(err, domain.ErrNotFound):
 	case err != nil:
 		return err
+	case h.upgrading[existing.ID] && !sameWorkerEndpoint(existing, node):
+		return fmt.Errorf("%w: upgrade in progress for node %s", domain.ErrConflict, node.Name)
 	case existing.Mode != node.Mode && (existing.Mode == domain.NodeModeEphemeral || node.Mode == domain.NodeModeEphemeral):
 		return fmt.Errorf("%w: cannot change node %s mode between %s and %s; tear down or retire it first",
 			domain.ErrConflict, node.Name, existing.Mode, node.Mode)
@@ -188,13 +224,26 @@ func (h *Hub) findEndpointAliasLocked(ctx context.Context, node domain.Node, ins
 
 type endpointLocation struct{ host, root string }
 
+// Normalize only for overlap comparisons. SSH aliases and connection
+// identity retain the exact target supplied at registration.
+func canonicalEndpointHost(target string) string {
+	host := strings.TrimSuffix(strings.ToLower(target[strings.LastIndex(target, "@")+1:]), ".")
+	if host == "localhost" {
+		return ""
+	}
+	if addr, err := netip.ParseAddr(host); err == nil && addr.Is4() && addr.IsLoopback() {
+		return ""
+	}
+	return host
+}
+
 // Local nodes and SSH targets on the Hub's own machine share one location space.
 func workerEndpointLocation(node domain.Node) endpointLocation {
 	host := ""
 	if node.Mode.IsRemote() {
-		host = strings.ToLower(node.SSHTarget[strings.LastIndex(node.SSHTarget, "@")+1:])
+		host = canonicalEndpointHost(node.SSHTarget)
 	}
-	if host == "" || host == "localhost" || host == "127.0.0.1" {
+	if host == "" {
 		return endpointLocation{root: resolveLocalRoot(node.WorkRoot)}
 	}
 	return endpointLocation{host: host, root: node.WorkRoot}
@@ -252,6 +301,7 @@ func (h *Hub) preflightNode(node domain.Node) (nodeProbeResult, *transport.NodeP
 	if err != nil {
 		return nodeProbeResult{}, nil, preflightError("worker-socket", err)
 	}
+	seq := h.probeSeq.Add(1)
 	probe, err := worker.Probe(ctx)
 	if err == nil {
 		err = ctx.Err()
@@ -260,10 +310,10 @@ func (h *Hub) preflightNode(node domain.Node) (nodeProbeResult, *transport.NodeP
 		_ = closeWorker(worker.WorkerRPC)
 		return nodeProbeResult{}, nil, preflightError("worker-socket", err)
 	}
-	return h.workerPreflight(node, worker, probe)
+	return h.workerPreflight(node, worker, probe, seq)
 }
 
-func (h *Hub) workerPreflight(node domain.Node, worker *workerConnection, probe transport.WorkerProbe) (nodeProbeResult, *transport.NodePreflight, error) {
+func (h *Hub) workerPreflight(node domain.Node, worker *workerConnection, probe transport.WorkerProbe, seq uint64) (nodeProbeResult, *transport.NodePreflight, error) {
 	probedAt := h.cfg.Clock()
 	if probe.Version == "" {
 		_ = closeWorker(worker.WorkerRPC)
@@ -283,7 +333,8 @@ func (h *Hub) workerPreflight(node domain.Node, worker *workerConnection, probe 
 	if probe.Version != h.cfg.Version {
 		preflight.Warnings = append(preflight.Warnings, fmt.Sprintf("Worker version %s differs from Hub version %s", probe.Version, h.cfg.Version))
 	}
-	return nodeProbeResult{node: node, worker: worker, probe: probe, probedAt: probedAt}, preflight, nil
+	h.registry.setWorkerProbe(worker, seq, probe)
+	return nodeProbeResult{node: node, worker: worker, probe: probe, probedAt: probedAt, probeSeq: seq}, preflight, nil
 }
 
 func preflightError(stage string, err error) error {
@@ -375,6 +426,9 @@ func (h *Hub) ManageNode(ctx context.Context, req transport.ManageNodeRequest) (
 		node, err = h.reconcileNodeLocked(ctx, node)
 		h.kick(node.ID)
 	case transport.NodeActionRetire:
+		if h.upgrading[node.ID] {
+			return result, fmt.Errorf("%w: upgrade in progress for node %s", domain.ErrConflict, node.Name)
+		}
 		if err := h.requireNoActiveNodeRuns(ctx, node, "node %s has active runs"); err != nil {
 			return result, err
 		}
@@ -385,11 +439,27 @@ func (h *Hub) ManageNode(ctx context.Context, req transport.ManageNodeRequest) (
 		node.Status, node.RetiredAt = domain.NodeStatusRetired, &now
 		worker := h.registry.current(node.ID)
 		h.dropWorker(node, worker)
+		h.forgetRetiredNodeLocked(node.ID)
 	}
 	if err != nil {
 		return result, err
 	}
 	return transport.ManageNodeResponse{Node: &node}, nil
+}
+
+// Called only after durable retirement, never for a transient disconnect
+// or a replacement connection. Admitted bulk users still own their client.
+func (h *Hub) forgetRetiredNodeLocked(id string) {
+	delete(h.firstFailAt, id)
+	delete(h.nodeProbeSeq, id)
+	h.probeMu.Lock()
+	delete(h.probeAfter, id)
+	delete(h.probeTargets, id)
+	h.probeMu.Unlock()
+	h.registry.mu.Lock()
+	delete(h.registry.versionSkews, id)
+	h.registry.mu.Unlock()
+	h.prep.retireNode(id)
 }
 
 func (h *Hub) SyncNode(ctx context.Context, req transport.SyncNodeRequest) (transport.SyncNodeResponse, error) {
@@ -424,10 +494,15 @@ func (h *Hub) SyncNode(ctx context.Context, req transport.SyncNodeRequest) (tran
 		return response, nil
 	}
 
-	inputs, err := h.bindRunInputs(ctx, exp.Config)
+	var localManifests map[string]syncer.Manifest
+	if slices.ContainsFunc(nodes, func(node domain.Node) bool { return node.Mode == domain.NodeModeLocal }) {
+		localManifests = make(map[string]syncer.Manifest)
+	}
+	inputs, releaseWeights, err := h.resolveInputs(ctx, exp.Config, false, localManifests)
 	if err != nil {
 		return response, err
 	}
+	defer releaseWeights()
 	envs := make(map[scheduler.AssetKey]assetSource)
 	envStatus := "not_configured"
 	if spec := exp.Config.EnvSpec; spec != nil && spec.ProjectPath != "" {
@@ -447,13 +522,10 @@ func (h *Hub) SyncNode(ctx context.Context, req transport.SyncNodeRequest) (tran
 	}
 
 	var localWarnings []string
-	if slices.ContainsFunc(nodes, func(node domain.Node) bool { return node.Mode == domain.NodeModeLocal }) {
+	if localManifests != nil {
 		for _, spec := range exp.Config.Datasets {
 			binding := syncer.BindResult{Path: inputs.DataDirs[spec.Name]}
-			manifest, err := syncer.ListDataset(ctx, binding.Path, spec.Exclude)
-			if err != nil {
-				return response, err
-			}
+			manifest := localManifests[spec.Name]
 			warnings, err := h.scanDatasetMeta(ctx, spec, exp.RepoPath, binding, manifest)
 			if err != nil {
 				return response, err
@@ -501,6 +573,7 @@ func (h *Hub) syncNode(ctx context.Context, exp domain.Experiment, node domain.N
 	h.resetProbe(node.ID)
 	poll := h.probeNode(ctx, node)
 	if poll.err != nil {
+		h.registry.evictUnlessNewer(node, poll.worker, false, poll.probeSeq)
 		if interpreterMode || len(envs) != 0 {
 			result.EnvStatus = "error"
 		}
@@ -513,7 +586,11 @@ func (h *Hub) syncNode(ctx context.Context, exp domain.Experiment, node domain.N
 		}
 		return fmt.Errorf("probe worker: %w", poll.err)
 	}
-	h.setWorkerProbe(ctx, node, poll.worker, poll.probe)
+	h.reconcileMu.Lock()
+	if h.admitNodeProbeLocked(node, poll, false) {
+		h.emitProbeSkewLocked(ctx, poll)
+	}
+	h.reconcileMu.Unlock()
 
 	var syncErr error
 	if interpreterMode && node.Mode == domain.NodeModeLocal {
@@ -608,6 +685,7 @@ func (h *Hub) ensureBaseWeight(ctx context.Context, worker *workerConnection, no
 			// either raced the upload or the Worker evicted the blob.
 			fresh := h.probeNode(ctx, node)
 			if fresh.err != nil {
+				h.registry.evictUnlessNewer(node, fresh.worker, false, fresh.probeSeq)
 				return fresh.err
 			}
 			if slices.Contains(fresh.probe.Cache.BlobHashes, hash) {

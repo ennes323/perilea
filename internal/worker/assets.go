@@ -97,19 +97,32 @@ func (w *Worker) PrepareDataset(ctx context.Context, name, manifestHash string) 
 	if err := ctx.Err(); err != nil {
 		return transport.DatasetStatus{}, err
 	}
+	return w.prepareDataset(name, manifestHash, w.datasets.PrepareDeferred)
+}
+
+func (w *Worker) prepareDataset(name, manifestHash string, prepare func(string, string) (syncer.DatasetState, func() error, error)) (transport.DatasetStatus, error) {
 	// Keep registration and the staging decision ordered even before the
 	// background verifier takes the cache lock.
 	key := transport.DatasetRef{Name: name, ManifestHash: manifestHash}
 	w.datasetUseMu.Lock()
-	defer w.datasetUseMu.Unlock()
 	w.jobsMu.Lock()
 	verifying := w.datasetJobs[key].State == transport.AssetStateVerifying
 	w.jobsMu.Unlock()
 	if verifying {
+		w.datasetUseMu.Unlock()
 		return transport.DatasetStatus{Name: name, ManifestHash: manifestHash, State: transport.AssetStateVerifying}, nil
 	}
-	state, err := w.datasets.Prepare(name, manifestHash)
-	if err != nil {
+	state, cleanup, err := prepare(name, manifestHash)
+	if err == nil && state.State == string(transport.AssetStateStaging) {
+		w.jobsMu.Lock()
+		if w.datasetJobs[key].State == transport.AssetStateFailed {
+			delete(w.datasetJobs, key)
+		}
+		w.jobsMu.Unlock()
+	}
+	w.datasetUseMu.Unlock()
+	// Detached trees belong only to this attempt, even after a partial reset.
+	if err = errors.Join(err, cleanup()); err != nil {
 		return transport.DatasetStatus{}, err
 	}
 	return transport.DatasetStatus{

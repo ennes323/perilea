@@ -4,6 +4,7 @@ package domain
 type CompareLimitationKind string
 
 const (
+	LimitationIgnoredArgsDiffer        CompareLimitationKind = "ignored_args_differ"
 	LimitationRepeatedCellObservations CompareLimitationKind = "repeated_cell_observations"
 	LimitationUnpairedCells            CompareLimitationKind = "unpaired_cells"
 	LimitationSingleCellDriven         CompareLimitationKind = "single_cell_driven"
@@ -12,6 +13,7 @@ const (
 	LimitationOperatingPointUnverified CompareLimitationKind = "operating_point_unverified"
 	LimitationSmallSampleSize          CompareLimitationKind = "small_sample_size"
 	LimitationSideEffectRegression     CompareLimitationKind = "side_effect_regression"
+	LimitationBaselineUnobserved       CompareLimitationKind = "baseline_unobserved"
 )
 
 // CompareCellSummary collapses repeated succeeded runs that share one matrix cell_key.

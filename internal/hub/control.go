@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -16,6 +17,9 @@ import (
 )
 
 func (h *Hub) ControlPlan(ctx context.Context, req transport.ControlPlanRequest) (transport.ControlPlanResponse, error) {
+	if req.ForceRelease && req.Action != transport.ControlActionMarkLost {
+		return transport.ControlPlanResponse{}, fmt.Errorf("%w: force_release requires mark_lost", domain.ErrInvalidArgument)
+	}
 	if req.Action == transport.ControlActionRetry {
 		return h.retryPlanRun(ctx, req)
 	}
@@ -111,6 +115,19 @@ func (h *Hub) ControlPlan(ctx context.Context, req transport.ControlPlanRequest)
 		return transport.ControlPlanResponse{Run: &run}, err
 
 	case transport.ControlActionMarkLost:
+		if req.ForceRelease {
+			run, err := h.store.GetRunByID(ctx, req.RunID)
+			if err != nil {
+				return response, err
+			}
+			if run.Status != domain.RunStatusLost || run.NodeID == "" {
+				return response, fmt.Errorf("%w: force_release requires a lost run with a node", domain.ErrConflict)
+			}
+			if err := h.releaseLostLocked(ctx, run, true, req.Reason); err != nil {
+				return response, err
+			}
+			return transport.ControlPlanResponse{Run: &run}, nil
+		}
 		if op := h.inflightDispatch[req.RunID]; op != nil {
 			if op.cancel == nil {
 				op.lostReason = &req.Reason
@@ -136,6 +153,24 @@ func (h *Hub) ControlPlan(ctx context.Context, req transport.ControlPlanRequest)
 	return response, fmt.Errorf("%w: unknown plan control action %q", domain.ErrInvalidArgument, req.Action)
 }
 
+// Serialized with placement and node management by reconcileMu. The event
+// releases ownership without changing the immutable terminal run or its reason.
+func (h *Hub) releaseLostLocked(ctx context.Context, run domain.Run, forced bool, reason string) error {
+	held, err := h.store.HasLostReservation(ctx, run.ID)
+	if err != nil || !held {
+		return err
+	}
+	payload, err := json.Marshal(map[string]any{"node_id": run.NodeID, "force_release": forced, "reason": reason})
+	if err != nil {
+		return err
+	}
+	if err := h.appendEvent(ctx, store.LostReleaseEvent, run, payload); err != nil {
+		return err
+	}
+	h.kick()
+	return nil
+}
+
 // markLostLocked requires h.reconcileMu.Lock.
 func (h *Hub) markLostLocked(ctx context.Context, id, reason string) (domain.Run, error) {
 	h.workspaceGate.RLock()
@@ -143,7 +178,7 @@ func (h *Hub) markLostLocked(ctx context.Context, id, reason string) (domain.Run
 	now := h.cfg.Clock().UTC()
 	run, _, err := h.store.MarkRunLostWithEvent(ctx, id, reason, now, domain.Event{TS: now, Type: "run_lost"})
 	if err == nil {
-		delete(h.dispatchAttempts, id)
+		h.forgetTerminalRunLocked(id)
 		h.dirtyPlans = true
 		h.notifyEvents(run)
 		h.kick(run.NodeID)
@@ -154,6 +189,8 @@ func (h *Hub) markLostLocked(ctx context.Context, id, reason string) (domain.Run
 // retryPlanRun holds no lock while a dispatch of the run is in flight, because a local
 // dispatch has no deadline. It resolves the request again after each wait.
 func (h *Hub) retryPlanRun(ctx context.Context, req transport.ControlPlanRequest) (transport.ControlPlanResponse, error) {
+	failed := make(map[string]error)
+	retryCtx := context.WithValue(ctx, checkpointFailuresKey{}, failed)
 	for {
 		h.lifecycleMu.RLock()
 		h.reconcileMu.Lock()
@@ -162,12 +199,23 @@ func (h *Hub) retryPlanRun(ctx context.Context, req transport.ControlPlanRequest
 			h.workspaceGate.RUnlock()
 			h.lifecycleMu.RUnlock()
 		})
-		response, op, err := h.tryRetryPlanRunLocked(ctx, req, ledgerWritten)
+		response, op, err := h.tryRetryPlanRunLocked(retryCtx, req, ledgerWritten)
 		// Drop all three locks before waiting for completion or cancellation. On success
 		// the loop reacquires them in order and tryRetryPlanRunLocked resolves the
 		// run, slot, plan and in-flight operation again.
 		ledgerWritten()
 		h.reconcileMu.Unlock()
+		var pending *checkpointRead
+		if errors.As(err, &pending) {
+			if readErr := h.readCheckpoint(ctx, pending); readErr != nil {
+				if ctx.Err() != nil {
+					return response, ctx.Err()
+				}
+				failed[pending.path] = readErr
+			}
+			// Re-resolve the request and retry budget after hashing without locks.
+			continue
+		}
 		if op == nil {
 			return response, err
 		}
@@ -306,6 +354,9 @@ func (h *Hub) tryRetryPlanRunLocked(ctx context.Context, req transport.ControlPl
 		if err != nil {
 			return response, nil, err
 		}
+		for id := range saved.Variants {
+			variantIDs[id] = true
+		}
 		for _, s := range slots {
 			variantIDs[s.VariantID] = true
 		}
@@ -337,6 +388,10 @@ func (h *Hub) tryRetryPlanRunLocked(ctx context.Context, req transport.ControlPl
 	var run domain.Run
 	if slot.ID != "" {
 		run, err = h.retrySlotLocked(ctx, old, slot, saved, reopened, false)
+		if errors.Is(err, store.ErrExternalInput) {
+			_, blockErr := h.blockPlanSlotLocked(ctx, slot, err)
+			err = errors.Join(err, blockErr)
+		}
 	} else {
 		run, err = h.freshRetryLocked(ctx, old, slot, nil)
 	}
@@ -352,6 +407,7 @@ func (h *Hub) tryRetryPlanRunLocked(ctx context.Context, req transport.ControlPl
 	return transport.ControlPlanResponse{Run: &current, ReopenedSlotIDs: reopened}, nil, errors.Join(scheduleErr, err)
 }
 
+var errRetryInputMissing = fmt.Errorf("%w: retry input has no present copies", domain.ErrNotFound)
 var errRetryDeferred = errors.New("waiting for cancellation")
 var errRetryBudget = errors.New("retry budget exhausted")
 
@@ -380,6 +436,23 @@ func (h *Hub) retrySlotLocked(ctx context.Context, old domain.Run, slot domain.P
 		if automatic && tip.Attempt > spec.Scheduling.MaxRetries {
 			return domain.Run{}, errRetryBudget
 		}
+		step, err := domain.EffectiveStep(spec, slot)
+		if err != nil {
+			return domain.Run{}, err
+		}
+		if err := validateSavedOutputs(step); err != nil {
+			return domain.Run{}, err
+		}
+		// A live attempt, an exhausted budget and an existing replacement
+		// must never be blocked by an input check for a fresh retry.
+		if _, err := h.verifyExternalInputs(ctx, tip.ExperimentID, spec, step); err != nil {
+			return domain.Run{}, err
+		}
+		// Only the new attempt takes the requesting slot's resolved priority.
+		tip.GPUMemoryMiB = step.GPUMemoryMiB
+		if step.Priority != nil {
+			tip.Priority = step.RunPriority()
+		}
 		return h.freshRetryLocked(ctx, tip, slot, reopened)
 	}
 	if tip.ID == slot.CurrentRunID {
@@ -396,7 +469,7 @@ func (h *Hub) retrySlotLocked(ctx context.Context, old domain.Run, slot domain.P
 	// Attach lost, cancelled and blocked tips for the next DAG pass.
 	// Only active work and successful outputs need a reuse check.
 	if !unsuccessful {
-		step, err := planStep(spec, slot.StepName)
+		step, err := domain.EffectiveStep(spec, slot)
 		if err != nil {
 			return domain.Run{}, err
 		}
@@ -447,17 +520,47 @@ func (h *Hub) freshRetryLocked(ctx context.Context, old domain.Run, slot domain.
 	if old.CreatedByPlanID == "" && slot.ID == "" {
 		var known bool
 		var err error
-		meta, known, err = h.loadRunMetadata(old.ID)
+		meta, known, err = h.loadRunMetadataCached(old.ID, false)
 		if err != nil {
 			return domain.Run{}, err
 		}
 		if !known {
 			return domain.Run{}, fmt.Errorf("%w: execution metadata for standalone run %s is unavailable", domain.ErrConflict, old.ID)
 		}
+		for _, art := range meta.Spec.Artifacts {
+			if err := domain.ValidateArtifactName(art.Name); err != nil {
+				return domain.Run{}, err
+			}
+		}
 	}
 	deps, err := h.store.ListRunDeps(ctx, old.ID)
 	if err != nil {
 		return domain.Run{}, err
+	}
+	var shas []string
+	for _, dep := range deps {
+		if dep.ArtifactName != "" {
+			shas = append(shas, dep.ArtifactSHA256)
+		}
+	}
+	copies, err := h.store.ListArtifactLocationsBySHAs(ctx, shas)
+	if err != nil {
+		return domain.Run{}, err
+	}
+	for _, dep := range deps {
+		if dep.ArtifactName == "" {
+			continue
+		}
+		if _, cached := h.blobs.Path(dep.ArtifactSHA256); cached {
+			continue
+		}
+		available, err := h.usableCopies(ctx, copies[dep.ArtifactSHA256])
+		if err != nil {
+			return domain.Run{}, fmt.Errorf("retry input %q: %w", dep.ArtifactName, err)
+		}
+		if !available {
+			return domain.Run{}, fmt.Errorf("%w: %q", errRetryInputMissing, dep.ArtifactName)
+		}
 	}
 	var retryWarnings []string
 	for _, w := range old.Warnings {
@@ -506,7 +609,7 @@ func (h *Hub) commitStandaloneRetry(ctx context.Context, params store.CommitRetr
 	var smokeRef string
 	if run.Scope == domain.RunScopeScratch {
 		smokeRef = domain.SmokeGitRef(run.ID)
-		if _, err := h.git.SnapshotRef(ctx, "", run.SnapshotCommit, smokeRef, ""); err != nil {
+		if _, err := h.git.SnapshotRef(ctx, "", run.SnapshotCommit, smokeRef); err != nil {
 			return store.CommitRetryResult{}, errors.Join(err, h.removeRunMetadata(run.ID))
 		}
 	}
@@ -548,6 +651,9 @@ func planTerminal(status domain.PlanStatus) bool {
 }
 
 func (h *Hub) WaitEvent(ctx context.Context, req transport.WaitEventRequest) (transport.WaitEventResponse, error) {
+	if req.Limit < 0 || (req.Payload != "" && req.Payload != "full" && req.Payload != "summary") {
+		return transport.WaitEventResponse{}, fmt.Errorf("%w: invalid event payload or limit", domain.ErrInvalidArgument)
+	}
 	if req.ExperimentID != "" {
 		exp, err := h.store.GetExperimentByID(ctx, req.ExperimentID)
 		if errors.Is(err, domain.ErrNotFound) {
@@ -564,7 +670,7 @@ func (h *Hub) WaitEvent(ctx context.Context, req transport.WaitEventRequest) (tr
 	}
 	timer := time.NewTimer(time.Duration(min(seconds, math.MaxInt64/int64(time.Second))) * time.Second)
 	defer timer.Stop()
-	filter := store.EventFilter{AfterSeq: req.AfterSeq, PlanID: req.PlanID, RunID: req.RunID, ExperimentID: req.ExperimentID}
+	filter := store.EventFilter{Limit: lookaheadLimit(req.Limit), AfterSeq: req.AfterSeq, PlanID: req.PlanID, RunID: req.RunID, ExperimentID: req.ExperimentID}
 	response := transport.WaitEventResponse{LastSeq: req.AfterSeq, Events: []domain.Event{}}
 	notify, unsubscribe := h.subscribeEvents(req)
 	defer unsubscribe()
@@ -579,6 +685,20 @@ func (h *Hub) WaitEvent(ctx context.Context, req transport.WaitEventRequest) (tr
 			return response, err
 		}
 		if len(events) > 0 {
+			if req.Limit > 0 && len(events) > req.Limit {
+				response.HasMore = true
+				events = events[:req.Limit]
+			}
+			if req.Payload == "summary" {
+				for i := range events {
+					if events[i].Type == domain.EventTypeConclusionRecorded {
+						events[i].Payload, err = conclusionEventSummary(events[i].Payload)
+						if err != nil {
+							return response, err
+						}
+					}
+				}
+			}
 			response.Events, response.LastSeq = events, events[len(events)-1].Seq
 		}
 		response.Terminal = terminal
@@ -587,12 +707,27 @@ func (h *Hub) WaitEvent(ctx context.Context, req transport.WaitEventRequest) (tr
 		}
 		select {
 		case <-notify:
+		case <-h.daemonCtx.Done():
+			return response, h.daemonCtx.Err()
 		case <-timer.C:
 			return response, nil
 		case <-ctx.Done():
 			return response, ctx.Err()
 		}
 	}
+}
+
+// Decode just the three fields needed by a waiter, leaving frozen evidence on disk.
+func conclusionEventSummary(payload json.RawMessage) (json.RawMessage, error) {
+	var rec struct {
+		ID         string `json:"id"`
+		Decision   string `json:"decision"`
+		EvidenceID string `json:"evidence_id"`
+	}
+	if err := json.Unmarshal(payload, &rec); err != nil {
+		return nil, err
+	}
+	return json.Marshal(map[string]string{"judgment_id": rec.ID, "decision": rec.Decision, "evidence_id": rec.EvidenceID})
 }
 
 func (h *Hub) waitTargetTerminal(ctx context.Context, req transport.WaitEventRequest) (bool, error) {

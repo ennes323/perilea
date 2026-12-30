@@ -46,16 +46,6 @@ func writeManageNodeResponse(text *strings.Builder, value transport.ManageNodeRe
 			fmt.Fprintf(text, "  Failed %s: %s\n", artifact.Name, artifact.Reason)
 		}
 		fmt.Fprintf(text, "  Remote cleaned: %t\n", teardown.RemoteCleaned)
-		if teardown.Deferred {
-			fmt.Fprint(text, "  Teardown deferred")
-			if teardown.DeferredStage != "" {
-				fmt.Fprintf(text, " at %s", teardown.DeferredStage)
-			}
-			fmt.Fprintln(text)
-		}
-		if teardown.Error != "" {
-			fmt.Fprintf(text, "  Error: %s\n", teardown.Error)
-		}
 		for _, warning := range teardown.Warnings {
 			fmt.Fprintf(text, "  Warning: %s\n", warning)
 		}

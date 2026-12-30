@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,8 +11,52 @@ import (
 	"github.com/ennes323/perilea/internal/domain"
 )
 
+func queryLimit(query url.Values) (int, error) {
+	value := query.Get("limit")
+	if value == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(value)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("%w: invalid limit: %q", domain.ErrInvalidArgument, value)
+	}
+	return n, nil
+}
+
+func ledgerListRequest(r *http.Request) (LedgerListRequest, error) {
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return LedgerListRequest{}, fmt.Errorf("%w: invalid list query: %v", domain.ErrInvalidArgument, err)
+	}
+	req := LedgerListRequest{ExperimentName: r.PathValue("experimentName")}
+	if req.ExperimentName == "" {
+		req.ExperimentName = query.Get("exp")
+	}
+	if query.Has("include_archived") {
+		req.IncludeArchived, err = strconv.ParseBool(query.Get("include_archived"))
+		if err != nil {
+			return req, fmt.Errorf("%w: invalid include_archived", domain.ErrInvalidArgument)
+		}
+	}
+	req.Limit, err = queryLimit(query)
+	return req, err
+}
+
+func serveLedgerList(list func(context.Context, LedgerListRequest) (LedgerListResponse, error)) http.HandlerFunc {
+	return serveJSON(func(r *http.Request) (LedgerListResponse, error) {
+		req, err := ledgerListRequest(r)
+		if err != nil {
+			return LedgerListResponse{}, err
+		}
+		return list(r.Context(), req)
+	})
+}
+
 func NewHubHTTPHandler(h HubHandler) http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/experiments", serveLedgerList(h.ListExperiments))
+	mux.HandleFunc("GET /v1/experiments/{experimentName}/variants", serveLedgerList(h.ListVariants))
+	mux.HandleFunc("GET /v1/plans", serveLedgerList(h.ListPlans))
 	mux.HandleFunc("GET /v1/health", serveJSON(func(r *http.Request) (HubHealthResponse, error) {
 		return h.Health(r.Context())
 	}))
@@ -49,6 +94,10 @@ func NewHubHTTPHandler(h HubHandler) http.Handler {
 		return h.CancelRun(r.Context(), r.PathValue("runID"), req)
 	}))
 	mux.HandleFunc("GET /v1/runs/{runID}/logs", serveLogs(h.GetRunLogs))
+	mux.HandleFunc("GET /v1/runs/{runID}/outputs", serveJSON(func(r *http.Request) (RunOutputsListResponse, error) {
+		return h.ListRunOutputs(r.Context(), r.PathValue("runID"))
+	}))
+	mux.HandleFunc("GET /v1/runs/{runID}/outputs/tail", serveRunOutputTail(h.TailRunOutput))
 	mux.HandleFunc("POST /v1/plans", serveJSONRequest(func(r *http.Request, req SubmitPlanRequest) (SubmitPlanResponse, error) {
 		return h.SubmitPlan(r.Context(), req)
 	}))
@@ -64,9 +113,14 @@ func NewHubHTTPHandler(h HubHandler) http.Handler {
 			return WaitEventResponse{}, fmt.Errorf("%w: invalid event wait query: %v", domain.ErrInvalidArgument, err)
 		}
 		req := WaitEventRequest{
+			Payload:      query.Get("payload"),
 			PlanID:       query.Get("plan_id"),
 			RunID:        query.Get("run_id"),
 			ExperimentID: query.Get("experiment_id"),
+		}
+		req.Limit, err = queryLimit(query)
+		if err != nil {
+			return WaitEventResponse{}, err
 		}
 		if afterSeq := query.Get("after_seq"); afterSeq != "" {
 			req.AfterSeq, err = strconv.ParseInt(afterSeq, 10, 64)
@@ -93,6 +147,8 @@ func NewHubHTTPHandler(h HubHandler) http.Handler {
 		return h.Brief(r.Context(), BriefRequest{
 			ExperimentName: query.Get("experiment"),
 			VariantName:    query.Get("variant"),
+			Detail:         query.Get("detail"),
+			JudgmentID:     query.Get("judgment_id"),
 		})
 	}))
 	mux.HandleFunc("POST /v1/nodes/manage", serveJSONRequest(func(r *http.Request, req ManageNodeRequest) (ManageNodeResponse, error) {
@@ -112,6 +168,9 @@ func NewHubHTTPHandler(h HubHandler) http.Handler {
 			RunID:          query.Get("run_id"),
 			Target:         query.Get("target"),
 		})
+	}))
+	mux.HandleFunc("POST /v1/compare/batch", serveJSONRequest(func(r *http.Request, req CompareBatchRequest) ([]CompareBatchItem, error) {
+		return h.CompareBatch(r.Context(), req)
 	}))
 	mux.HandleFunc("POST /v1/compare", serveJSONRequest(func(r *http.Request, req CompareRequest) (domain.CompareReport, error) {
 		if planID := r.URL.Query().Get("plan_id"); planID != "" {
@@ -148,7 +207,7 @@ func NewHubHTTPHandler(h HubHandler) http.Handler {
 	mux.HandleFunc("POST /v1/gc", serveJSONRequest(func(r *http.Request, req GCRequest) (domain.GCReport, error) {
 		return h.RunGC(r.Context(), req)
 	}))
-	mux.HandleFunc("GET /v1/runs", serveJSON(func(r *http.Request) ([]domain.Run, error) {
+	legacyRuns := serveJSON(func(r *http.Request) ([]domain.Run, error) {
 		query, err := url.ParseQuery(r.URL.RawQuery)
 		if err != nil {
 			return nil, fmt.Errorf("%w: invalid run list query: %v", domain.ErrInvalidArgument, err)
@@ -172,14 +231,22 @@ func NewHubHTTPHandler(h HubHandler) http.Handler {
 				return nil, fmt.Errorf("%w: invalid include_scratch: %q", domain.ErrInvalidArgument, value)
 			}
 		}
-		if value := query.Get("limit"); value != "" {
-			req.Limit, err = strconv.Atoi(value)
-			if err != nil {
-				return nil, fmt.Errorf("%w: invalid limit: %q", domain.ErrInvalidArgument, value)
-			}
+		req.Limit, err = queryLimit(query)
+		if err != nil {
+			return nil, err
 		}
 		return h.ListRuns(r.Context(), req)
-	}))
+	})
+	// Only the new parameters select the envelope. Legacy callers already send limit.
+	runPage := serveLedgerList(h.ListRunsPage)
+	mux.HandleFunc("GET /v1/runs", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if q.Has("include_archived") || q.Has("exp") {
+			runPage(w, r)
+			return
+		}
+		legacyRuns(w, r)
+	})
 	mux.HandleFunc("POST /v1/workspaces/open", serveJSONRequest(func(r *http.Request, req OpenWorkspaceRequest) (OpenWorkspaceResponse, error) {
 		return h.OpenWorkspace(r.Context(), req)
 	}))

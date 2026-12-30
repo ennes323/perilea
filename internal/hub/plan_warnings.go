@@ -3,16 +3,12 @@ package hub
 import (
 	"fmt"
 	"maps"
-	"regexp"
 	"slices"
 	"strings"
 
 	"github.com/ennes323/perilea/internal/domain"
 	"github.com/ennes323/perilea/internal/syncer"
 )
-
-// Match the Worker's braced environment variables first so they don't count as axes.
-var planCommandVariable = regexp.MustCompile(`\${PERILEA_[A-Za-z0-9_]+}|{([^{}]+)}`)
 
 func planSpecWarnings(spec domain.PlanSpec) []string {
 	used := make(map[string]bool)
@@ -31,24 +27,14 @@ func planSpecWarnings(spec domain.PlanSpec) []string {
 		for _, arm := range spec.Arms {
 			args = append(args, arm.ExtraArgs[step.Name]...)
 		}
-		for _, arg := range args {
-			for _, match := range planCommandVariable.FindAllStringSubmatch(arg, -1) {
-				if match[1] != "" {
-					used[match[1]] = true
-				}
-			}
+		for _, key := range domain.ExtractCommandPlaceholders(args) {
+			used[key] = true
 		}
 	}
 	// All arms share the same matrix coordinates and step commands.
 	seen := make(map[string]string)
 	for _, arm := range spec.Arms {
-		inputs := domain.PlanArmSpec{Code: arm.Code, Vars: arm.Vars, ExtraArgs: make(map[string][]string)}
-		for step, args := range arm.ExtraArgs {
-			if len(args) > 0 {
-				inputs.ExtraArgs[step] = args
-			}
-		}
-		key, err := domain.CanonicalDigest(inputs)
+		key, err := arm.ExecutionKey()
 		if err != nil {
 			continue
 		}

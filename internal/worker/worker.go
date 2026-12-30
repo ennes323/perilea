@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"maps"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,11 +31,12 @@ import (
 )
 
 type Config struct {
-	WorkRoot   string
-	Version    string
-	ShimBinary string
-	ShimArgs   []string
-	Prober     SystemProber
+	WorkRoot         string
+	Version          string
+	ShimBinary       string
+	ShimArgs         []string
+	Prober           SystemProber
+	WeightRetryBytes int64 // Logical byte limit for private weight staging. Nonpositive selects half the available space.
 }
 
 type cancelEscalation struct {
@@ -67,15 +70,20 @@ func (e *cancelEscalation) shorten(deadline time.Time) {
 }
 
 type cachedRunOutputs struct {
-	resultFiles []string
-	artifacts   []transport.DiscoveredArtifact
+	RunID       string                         `json:"run_id"`
+	ResultFiles []string                       `json:"result_files"`
+	Artifacts   []transport.DiscoveredArtifact `json:"artifacts"`
+	Warning     string                         `json:"warning,omitempty"`
+	Version     int                            `json:"version"`
 }
 
 type outputScanJob struct {
-	dir    string
-	done   chan struct{}
-	result cachedRunOutputs
-	ok     bool
+	identity os.FileInfo
+	dir      string
+	done     chan struct{}
+	result   cachedRunOutputs
+	ok       bool
+	pruning  bool
 }
 
 type Worker struct {
@@ -88,10 +96,14 @@ type Worker struct {
 	blobs                     *syncer.BlobCache
 	envs                      *syncer.EnvCache
 	datasets                  *syncer.DatasetCache
-	runLocks                  sync.Map
-	outputCache               sync.Map
-	logTails                  sync.Map // run ID -> cachedLogTail
+	locksMu                   sync.Mutex
+	runLocks                  map[string]*runMutex
+	outputCache               runCache[outputSummary]
+	logTails                  runCache[cachedLogTail]
+	terminals                 runCache[terminalSummary]
 	refVerify                 singleflight.Group
+	weightChecks              weightCheckCache
+	verifySlots               chan struct{}
 
 	// datasetDeleteMu serializes deletions. datasetUseMu guards the two maps below, which fence a
 	// deletion against verification start and run publication without blocking dispatch on disk I/O.
@@ -128,6 +140,26 @@ type Worker struct {
 }
 
 var _ transport.WorkerHandler = (*Worker)(nil)
+
+func defaultWeightRetryBytes(root string) int64 {
+	var fs syscall.Statfs_t
+	if syscall.Statfs(root, &fs) != nil || fs.Bsize <= 0 {
+		return 64 << 30
+	}
+	return weightRetryBudget(uint64(fs.Bavail), uint64(fs.Bsize))
+}
+
+func weightRetryBudget(blocks, size uint64) int64 {
+	if blocks > 0 && size > 0 {
+		if blocks > math.MaxUint64/size {
+			return math.MaxInt64
+		}
+		if half := blocks * size / 2; half > 0 {
+			return int64(half)
+		}
+	}
+	return 64 << 30
+}
 
 func New(cfg Config) (*Worker, error) {
 	if cfg.WorkRoot == "" {
@@ -194,13 +226,26 @@ func New(cfg Config) (*Worker, error) {
 			return nil, err
 		}
 	}
+	// The root lease excludes other Workers. Finish before admitting new
+	// writers, and respect independent cache and surviving process leases.
+	cleanCrashStaging(runsDir, treeDir, blobDir, envDir, datasetDir)
+	// Keep scratch outside runs: ".weight-retry" is a valid published run ID.
+	retryRoot := filepath.Join(root, ".weight-retry")
+	if err := os.RemoveAll(retryRoot); err != nil {
+		return nil, err
+	}
+	if cfg.WeightRetryBytes <= 0 {
+		cfg.WeightRetryBytes = defaultWeightRetryBytes(root)
+	}
 	lifeCtx, lifeCancel := context.WithCancel(context.Background())
 	w := &Worker{
 		root: root, runsDir: runsDir, instanceID: domain.NewULID(),
 		version: cfg.Version, shimBinary: cfg.ShimBinary, shimArgs: slices.Clone(cfg.ShimArgs), prober: cfg.Prober,
 		trees: syncer.NewTreeCache(treeDir), blobs: syncer.NewBlobCache(blobDir), lock: lock,
 		envs: syncer.NewEnvCache(envDir), datasets: syncer.NewDatasetCache(datasetDir),
-		lifeCtx: lifeCtx, lifeCancel: lifeCancel,
+		lifeCtx: lifeCtx, lifeCancel: lifeCancel, verifySlots: make(chan struct{}, 8),
+		weightChecks:      weightCheckCache{root: retryRoot, limit: cfg.WeightRetryBytes, admission: make(chan struct{}, 4)},
+		runLocks:          make(map[string]*runMutex),
 		cancels:           make(map[string]*cancelEscalation),
 		scans:             make(map[string]*outputScanJob),
 		scanOutputs:       scanRunOutputsSync,
@@ -222,6 +267,11 @@ func New(cfg Config) (*Worker, error) {
 func (w *Worker) SocketPath() string { return transport.WorkerSocketPath(w.root) }
 func (w *Worker) InstanceID() string { return w.instanceID }
 
+// Health needs only immutable configuration, even while a probe is blocked.
+func (w *Worker) Health(context.Context) (transport.WorkerHealthResponse, error) {
+	return transport.WorkerHealthResponse{Status: "ok", Version: w.version}, nil
+}
+
 func (w *Worker) Start(ctx context.Context) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -239,6 +289,7 @@ func (w *Worker) Start(ctx context.Context) error {
 		return err
 	}
 	w.server = server
+	slog.Info("worker started", "instance_id", w.instanceID, "version", w.version, "socket", w.SocketPath())
 	return nil
 }
 
@@ -268,6 +319,7 @@ func (w *Worker) Shutdown(ctx context.Context) error {
 	w.scansMu.Lock()
 	w.lifeCancel()
 	w.stopMu.Unlock()
+	w.weightChecks.clear()
 	for _, id := range w.scanQueue {
 		close(w.scans[id].done)
 		delete(w.scans, id)
@@ -294,6 +346,9 @@ func (w *Worker) Shutdown(ctx context.Context) error {
 		err = errors.Join(err, removeErr)
 	}
 	err = errors.Join(err, lock.Close())
+	if server != nil {
+		slog.Info("worker stopped", "instance_id", w.instanceID, "socket", w.SocketPath(), "error", err)
+	}
 	return err
 }
 
@@ -310,6 +365,35 @@ func (w *Worker) goTracked(fn func()) bool {
 	}
 	w.cancelWG.Go(fn)
 	return true
+}
+
+// Count holders and waiters, including callers between lookup and Lock.
+// An idle ID has no mutex to retain or evict during later probes.
+type runMutex struct {
+	sync.Mutex
+	refs int
+}
+
+func (w *Worker) retainRunMutex(id string) *runMutex {
+	w.locksMu.Lock()
+	defer w.locksMu.Unlock()
+	m := w.runLocks[id]
+	if m == nil {
+		m = &runMutex{}
+		w.runLocks[id] = m
+	}
+	m.refs++
+	return m
+}
+
+func (w *Worker) releaseRunMutex(id string) {
+	w.locksMu.Lock()
+	defer w.locksMu.Unlock()
+	m := w.runLocks[id]
+	m.refs--
+	if m.refs == 0 {
+		delete(w.runLocks, id)
+	}
 }
 
 func validRunID(id string) bool {
@@ -364,6 +448,16 @@ func initialRunState(id string) RunStateFile {
 
 // readRunIn is readRun for a caller that already holds the run directory.
 func readRunIn(root *os.Root, id string) (RunStateFile, *RunExitFile, error) {
+	state, exit, err := readRunRecords(root, id)
+	if err != nil || state.Status.IsTerminal() {
+		return state, exit, err
+	}
+	return resolveLiveRun(root, state, exit)
+}
+
+// The on-disk state must itself be terminal before Probe may memoize it.
+// An exit alone still depends on cancellation markers and shim publication.
+func readRunRecords(root *os.Root, id string) (RunStateFile, *RunExitFile, error) {
 	state := initialRunState(id)
 	stateErr := readJSONIn(root, stateFile, &state)
 	if stateErr != nil && !errors.Is(stateErr, os.ErrNotExist) {
@@ -381,19 +475,24 @@ func readRunIn(root *os.Root, id string) (RunStateFile, *RunExitFile, error) {
 			return state, nil, err
 		}
 	}
-	if state.Status.IsTerminal() {
-		if exitErr == nil {
-			return state, &exit, nil
-		}
-		return state, nil, nil
+	if exitErr == nil {
+		return state, &exit, nil
+	}
+	return state, nil, nil
+}
+
+func resolveLiveRun(root *os.Root, state RunStateFile, exit *RunExitFile) (RunStateFile, *RunExitFile, error) {
+	var endedAt time.Time
+	if exit != nil {
+		endedAt = exit.EndedAt
 	}
 	// Use the same cancellation cutoff as the shim when exit.json appears before state.json.
-	marked, err := cancelRequestedBefore(root.Name(), exit.EndedAt)
+	marked, err := cancelRequestedBefore(root.Name(), endedAt)
 	if err != nil {
 		return state, nil, err
 	}
 	state.CancelRequested = state.CancelRequested || marked
-	if exitErr == nil {
+	if exit != nil {
 		// A shim can publish its exit record after this read of the running state.
 		if state.PID == 0 {
 			var latest RunStateFile
@@ -408,7 +507,7 @@ func readRunIn(root *os.Root, id string) (RunStateFile, *RunExitFile, error) {
 			state.Status, state.StateSeq = exit.status(state.CancelRequested), 3
 			state.FailureReason = exit.FailureReason
 		}
-		return state, &exit, nil
+		return state, exit, nil
 	}
 	return state, nil, nil
 }
@@ -430,10 +529,7 @@ func nextPoll(delay time.Duration) time.Duration {
 }
 
 func validateOutputRelPath(p string) error {
-	if p == "" || p == "." || strings.ContainsAny(p, "\\\x00") || !fs.ValidPath(p) {
-		return fmt.Errorf("%w: invalid relative output path %q", domain.ErrInvalidArgument, p)
-	}
-	return nil
+	return transport.ValidateOutputPath(p)
 }
 
 func (w *Worker) Dispatch(ctx context.Context, req transport.DispatchRequest) (response transport.DispatchResponse, err error) {
@@ -451,15 +547,15 @@ func (w *Worker) Dispatch(ctx context.Context, req transport.DispatchRequest) (r
 		}
 	}
 	for _, art := range spec.Artifacts {
-		if strings.TrimSpace(art.Name) == "" {
-			return transport.DispatchResponse{}, fmt.Errorf("%w: artifact name is required", domain.ErrInvalidArgument)
+		if err := domain.ValidateArtifactName(art.Name); err != nil {
+			return transport.DispatchResponse{}, err
 		}
 		if err := validateOutputRelPath(art.Path); err != nil {
 			return transport.DispatchResponse{}, err
 		}
 	}
-	lock, _ := w.runLocks.LoadOrStore(spec.RunID, &sync.Mutex{})
-	runLock := lock.(*sync.Mutex)
+	runLock := w.retainRunMutex(spec.RunID)
+	defer w.releaseRunMutex(spec.RunID)
 	runLock.Lock()
 	defer runLock.Unlock()
 
@@ -474,67 +570,89 @@ func (w *Worker) Dispatch(ctx context.Context, req transport.DispatchRequest) (r
 	state, err := currentRunState(dir, spec.RunID)
 	if err == nil {
 		// A Hub that lost the first reply still needs the preflight of the run's environment.
-		_, preflight, _ = w.envs.Ready(spec.EnvHash)
+		if root, openErr := os.OpenRoot(dir); openErr == nil {
+			defer root.Close()
+			var disk RunDiskSpec
+			if readJSONIn(root, specFile, &disk) == nil && disk.Spec.RunID == spec.RunID && disk.Spec.EnvHash != "" {
+				_, preflight, _ = w.envs.Ready(disk.Spec.EnvHash)
+			}
+		}
 		return w.dispatchResponse(state, true), nil
 	}
 	if !errors.Is(err, domain.ErrNotFound) {
 		return transport.DispatchResponse{}, err
 	}
 
-	preflight, err = w.prepareRun(ctx, dir, spec, state)
-	if err != nil {
+	// A detached single-weight refusal is final for this retry. Avoid
+	// rebuilding the work tree and syncing control files just to report it.
+	if err := w.weightChecks.retryError(spec.RunID, spec.BaseWeights); err != nil {
 		return transport.DispatchResponse{}, err
 	}
-	// Keep the launch fenced even if this Worker dies before the shim
-	// writes state. The shim never reads stdin and the workload gets /dev/null.
-	// The kernel releases the lock when the last copy of this descriptor closes.
-	lease, err := lockRun(dir)
-	if err == nil {
-		cmd := exec.Command(w.shimBinary, append(slices.Clone(w.shimArgs), dir)...)
-		cmd.Stdin = lease
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-		err = cmd.Start()
-		lease.Close()
-		if err == nil {
-			done := make(chan error, 1)
-			// The reaper stays outside cancelWG: Shutdown must not wait for a detached shim.
-			go func() {
-				done <- cmd.Wait()
-				if _, err := os.Lstat(filepath.Join(dir, exitFile)); err == nil {
-					w.startOutputScan(spec.RunID, dir)
-				}
-			}()
-			return w.awaitShim(ctx, dir, state, done)
+	var lease *os.File
+	preflight, lease, err = w.prepareRun(ctx, dir, spec, state)
+	if isPublished(err) {
+		// Launch once from the visible directory. A retry observes that run.
+		defer func(syncErr error) { err = errors.Join(err, syncErr) }(err)
+	} else if err != nil {
+		if lease != nil {
+			_ = lease.Close()
 		}
+		return transport.DispatchResponse{}, err
+	}
+	// Keep the staging lease across publication and launch so there is no
+	// unlocked gap and no second flock that can contend with a concurrent
+	// fork's pre-exec descriptor copy. The shim never reads stdin and the
+	// workload gets /dev/null. The kernel releases the lock when the last
+	// copy of this descriptor closes.
+	defer func() {
+		if lease != nil {
+			_ = lease.Close()
+		}
+	}()
+	cmd := exec.Command(w.shimBinary, append(slices.Clone(w.shimArgs), dir)...)
+	cmd.Stdin = lease
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	err = cmd.Start()
+	if err == nil {
+		_ = lease.Close()
+		lease = nil
+		done := make(chan error, 1)
+		// The reaper stays outside cancelWG: Shutdown must not wait for a detached shim.
+		go func() {
+			done <- cmd.Wait()
+			if _, err := os.Lstat(filepath.Join(dir, exitFile)); err == nil {
+				w.startOutputScan(spec.RunID, dir)
+			}
+		}()
+		return w.awaitShim(ctx, dir, state, done)
 	}
 
 	return w.shimLaunchFailed(dir, state, err)
 }
 
-func (w *Worker) prepareRun(ctx context.Context, dir string, spec transport.RunSpec, state RunStateFile) (json.RawMessage, error) {
+func (w *Worker) prepareRun(ctx context.Context, dir string, spec transport.RunSpec, state RunStateFile) (preflight json.RawMessage, lease *os.File, err error) {
 	if spec.EnvHash != "" && spec.VenvPath != "" {
-		return nil, fmt.Errorf("%w: EnvHash and VenvPath are mutually exclusive", domain.ErrInvalidArgument)
+		return nil, nil, fmt.Errorf("%w: EnvHash and VenvPath are mutually exclusive", domain.ErrInvalidArgument)
 	}
 	for _, ref := range spec.DatasetRefs {
 		if _, exists := spec.DataDirs[ref.Name]; exists {
-			return nil, fmt.Errorf("%w: dataset %q appears in both DataDirs and DatasetRefs", domain.ErrInvalidArgument, ref.Name)
+			return nil, nil, fmt.Errorf("%w: dataset %q appears in both DataDirs and DatasetRefs", domain.ErrInvalidArgument, ref.Name)
 		}
 	}
 	for alias, ref := range spec.RefBlobs {
 		if _, exists := spec.Refs[alias]; exists {
-			return nil, fmt.Errorf("%w: alias %q appears in both Refs and RefBlobs", domain.ErrInvalidArgument, alias)
+			return nil, nil, fmt.Errorf("%w: alias %q appears in both Refs and RefBlobs", domain.ErrInvalidArgument, alias)
 		}
 		if !validRefComponent(alias) || !validRefComponent(ref.Name) {
-			return nil, fmt.Errorf("%w: invalid reference alias or filename %q/%q", domain.ErrInvalidArgument, alias, ref.Name)
+			return nil, nil, fmt.Errorf("%w: invalid reference alias or filename %q/%q", domain.ErrInvalidArgument, alias, ref.Name)
 		}
 	}
 
 	effective := spec
-	var preflight json.RawMessage
 	if spec.EnvHash != "" {
 		path, probe, ready := w.envs.Ready(spec.EnvHash)
 		if !ready {
-			return nil, fmt.Errorf("%w: env %s is not ready", domain.ErrNotFound, spec.EnvHash)
+			return nil, nil, fmt.Errorf("%w: env %s is not ready", domain.ErrNotFound, spec.EnvHash)
 		}
 		effective.VenvPath, preflight = path, probe
 	}
@@ -542,7 +660,7 @@ func (w *Worker) prepareRun(ctx context.Context, dir string, spec transport.RunS
 		// The reservation lasts until the run directory is published, where DeleteDataset finds it.
 		release, err := w.reserveDatasets(spec.DatasetRefs)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		defer release()
 		effective.DataDirs = make(map[string]string, len(spec.DataDirs)+len(spec.DatasetRefs))
@@ -550,7 +668,7 @@ func (w *Worker) prepareRun(ctx context.Context, dir string, spec transport.RunS
 		for _, ref := range spec.DatasetRefs {
 			path, ready := w.datasets.Ready(ref.Name, ref.ManifestHash)
 			if !ready {
-				return nil, fmt.Errorf("%w: dataset %s@%s is not ready", domain.ErrNotFound, ref.Name, ref.ManifestHash)
+				return nil, nil, fmt.Errorf("%w: dataset %s@%s is not ready", domain.ErrNotFound, ref.Name, ref.ManifestHash)
 			}
 			effective.DataDirs[ref.Name] = path
 		}
@@ -569,15 +687,24 @@ func (w *Worker) prepareRun(ctx context.Context, dir string, spec transport.RunS
 	}
 	argv, overlay, err := executionOverlay(effective, disk.OutDir, disk.WeightsDir, inheritedEnv(os.Environ()))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	disk.Argv, disk.EnvOverlay = argv, overlay
 
 	staging, err := os.MkdirTemp(w.runsDir, ".run-")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	defer os.RemoveAll(staging)
+	defer removeStaging(staging)
+	stageLease, err := lockRun(staging)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() {
+		if lease == nil {
+			_ = stageLease.Close()
+		}
+	}()
 	// Every task writes its own part of staging. Wait ends them all before staging is removed.
 	group, groupCtx := errgroup.WithContext(ctx)
 	group.SetLimit(8)
@@ -594,7 +721,7 @@ func (w *Worker) prepareRun(ctx context.Context, dir string, spec transport.RunS
 			if err := os.MkdirAll(refDir, 0o700); err != nil {
 				return err
 			}
-			return os.Link(source, filepath.Join(refDir, ref.Name))
+			return syncer.LinkRefBlob(source, filepath.Join(refDir, ref.Name))
 		})
 	}
 	group.Go(func() error {
@@ -606,24 +733,61 @@ func (w *Worker) prepareRun(ctx context.Context, dir string, spec transport.RunS
 			return os.Mkdir(weightsDir, 0o700)
 		}
 		weights := make([]syncer.WeightRef, 0, len(spec.BaseWeights))
+		var hashes []string
+		seen := make(map[string]bool)
 		for _, ref := range spec.BaseWeights {
+			if !seen[ref.SHA256] {
+				seen[ref.SHA256] = true
+				hashes = append(hashes, ref.SHA256)
+			}
 			weights = append(weights, syncer.WeightRef{Name: ref.Name, SHA256: ref.SHA256})
 		}
-		return w.blobs.PrepareWeightsDir(groupCtx, weights, weightsDir)
+		// Earlier digests must remain isolated while later checks run.
+		var verify func(string) (syncer.VerifiedBlob, error)
+		if len(hashes) == 1 {
+			verify = w.hashBlob
+		}
+		return syncer.PrepareWeightsDirWith(groupCtx, weights, weightsDir, func(ctx context.Context, hash string) (syncer.VerifiedBlob, error) {
+			return w.resolveWeight(ctx, pendingWeight{spec.RunID, hash}, hashes, verify)
+		})
 	})
 	// Staging is unpublished, so the control files need no temporary names of their own.
-	group.Go(func() error { return writeJSON(filepath.Join(staging, specFile), disk) })
+	group.Go(func() error {
+		path := filepath.Join(staging, specFile)
+		if err := writeJSON(path, disk); err != nil {
+			return err
+		}
+		// Measure the exact encoder output, including escapes, overlay and newline.
+		info, err := os.Stat(path)
+		if err != nil {
+			return err
+		}
+		if info.Size() > maxControlFileBytes {
+			return fmt.Errorf("%w: %s exceeds %d bytes", domain.ErrInvalidArgument, specFile, maxControlFileBytes)
+		}
+		return nil
+	})
 	group.Go(func() error { return writeJSON(filepath.Join(staging, stateFile), state) })
 	if err := group.Wait(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := os.Mkdir(filepath.Join(staging, "out"), 0o700); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return preflight, os.Rename(staging, dir)
+	// The files were individually synced. Order their directory entries
+	// before the rename and the runs directory entry after it.
+	if err := syncControlDir(filepath.Join(staging, specFile)); err != nil {
+		return nil, nil, err
+	}
+	if err := os.Rename(staging, dir); err != nil {
+		return nil, nil, err
+	}
+	// The published links now own the verified bytes. Wake the next run.
+	w.weightChecks.dropRun(spec.RunID)
+	return preflight, stageLease, syncPublished(dir)
 }
 
 // reserveDatasets keeps DeleteDataset away from the generations until the caller releases them.
@@ -649,16 +813,463 @@ func (w *Worker) reserveDatasets(refs []transport.DatasetRef) (func(), error) {
 	}, nil
 }
 
+type pendingWeight struct{ runID, hash string }
+
+type weightCheck struct {
+	size   int64 // materialized bytes, guarded by weightCheckCache.mu
+	done   chan struct{}
+	hashes []string
+	blob   syncer.VerifiedBlob
+	err    error
+}
+
+const (
+	weightHashTimeout = 30 * time.Minute
+	weightIdleTTL     = 2 * weightHashTimeout
+)
+
+// A retry can spend several RPCs making progress through different weights.
+// Refresh the whole run together, including its earlier completed checks.
+type weightCheckCache struct {
+	root        string
+	limit, used int64
+	admission   chan struct{}
+	mu          sync.Mutex
+	runs        map[string]*runWeightChecks
+	waiters     []*weightWaiter
+}
+
+type weightWaiter struct {
+	runID string
+	bytes int64
+	ready chan struct{}
+	err   error
+}
+
+type runWeightChecks struct {
+	reserved, materialized int64
+	waiter                 *weightWaiter
+	staged                 bool
+	checks                 map[string]*weightCheck
+	timer                  *time.Timer
+}
+
+func (c *weightCheckCache) acquire(key pendingWeight) (*weightCheck, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.runs == nil {
+		c.runs = make(map[string]*runWeightChecks)
+	}
+	run := c.runs[key.runID]
+	if run == nil {
+		run = &runWeightChecks{checks: make(map[string]*weightCheck)}
+		c.runs[key.runID] = run
+	}
+	// An already fired callback can be waiting for mu. Only the current
+	// timer may retire this run, even if the run ID has since been reused.
+	if run.timer == nil || !run.timer.Stop() {
+		var timer *time.Timer
+		timer = time.AfterFunc(weightIdleTTL, func() {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if c.runs[key.runID] == run && run.timer == timer {
+				c.dropLocked(key.runID)
+			}
+		})
+		run.timer = timer
+	} else {
+		run.timer.Reset(weightIdleTTL)
+	}
+	if check := run.checks[key.hash]; check != nil {
+		return check, true
+	}
+	check := &weightCheck{done: make(chan struct{})}
+	run.checks[key.hash] = check
+	return check, false
+}
+
+var errWeightRetryExceedsLimit = fmt.Errorf("%w: private weight staging exceeds limit", domain.ErrPrecondition)
+
+func (c *weightCheckCache) retryError(runID string, weights []transport.BlobRef) error {
+	if len(weights) == 0 {
+		return nil
+	}
+	hashes := make([]string, 0, len(weights))
+	seen := make(map[string]bool, len(weights))
+	for _, weight := range weights {
+		if !seen[weight.SHA256] {
+			seen[weight.SHA256] = true
+			hashes = append(hashes, weight.SHA256)
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	run := c.runs[runID]
+	if run == nil {
+		return nil
+	}
+	check := run.checks[hashes[0]]
+	if check == nil {
+		return nil
+	}
+	select {
+	case <-check.done:
+		if errors.Is(check.err, errWeightRetryExceedsLimit) && slices.Equal(check.hashes, hashes) {
+			return check.err
+		}
+	default:
+	}
+	return nil
+}
+
+func (c *weightCheckCache) reserveRun(ctx context.Context, runID string, totalBytes int64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	run := c.runs[runID]
+	if run == nil {
+		return os.ErrClosed
+	}
+	if run.staged { // Includes a reservation for zero-length files.
+		if totalBytes > run.reserved {
+			return fmt.Errorf("%w: weights exceed run reservation", domain.ErrPrecondition)
+		}
+		return nil
+	}
+	if totalBytes > c.limit {
+		return fmt.Errorf("%w: requires %d bytes, limit %d bytes", errWeightRetryExceedsLimit, totalBytes, c.limit)
+	}
+	waiter := run.waiter
+	if waiter == nil {
+		if len(c.waiters) == 0 && totalBytes <= c.limit-c.used {
+			return c.grantLocked(runID, run, totalBytes)
+		}
+		waiter = &weightWaiter{runID: runID, bytes: totalBytes, ready: make(chan struct{})}
+		run.waiter = waiter
+		c.waiters = append(c.waiters, waiter)
+	} else if totalBytes > waiter.bytes {
+		return fmt.Errorf("%w: weights exceed queued reservation", domain.ErrPrecondition)
+	}
+
+	c.mu.Unlock()
+	select {
+	case <-waiter.ready:
+	case <-ctx.Done():
+	}
+	c.mu.Lock()
+	if run.waiter == waiter {
+		c.removeWaiterLocked(run, ctx.Err())
+		c.grantWaitersLocked()
+	}
+	if c.runs[runID] != run {
+		return os.ErrClosed
+	}
+	return waiter.err
+}
+
+func (c *weightCheckCache) grantLocked(id string, run *runWeightChecks, size int64) error {
+	if err := os.Mkdir(c.root, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	if !realDirectory(c.root) {
+		return fmt.Errorf("%w: invalid weight staging root", domain.ErrPrecondition)
+	}
+	// Never adopt a pre-existing directory, including an alias of another run.
+	if err := os.Mkdir(filepath.Join(c.root, id), 0700); err != nil {
+		return err
+	}
+	run.staged = true
+	run.reserved = size
+	c.used += size
+	return nil
+}
+
+func (c *weightCheckCache) removeWaiterLocked(run *runWeightChecks, err error) {
+	waiter := run.waiter
+	i := slices.Index(c.waiters, waiter)
+	c.waiters = slices.Delete(c.waiters, i, i+1)
+	run.waiter = nil
+	waiter.err = err
+	close(waiter.ready)
+}
+
+func (c *weightCheckCache) grantWaitersLocked() {
+	for len(c.waiters) > 0 {
+		head := c.waiters[0]
+		if head.bytes > c.limit-c.used {
+			return // Smaller requests cannot bypass the head.
+		}
+		run := c.runs[head.runID]
+		c.removeWaiterLocked(run, c.grantLocked(head.runID, run, head.bytes))
+	}
+}
+
+func (c *weightCheckCache) admit(key pendingWeight, check *weightCheck, size int64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	run := c.runs[key.runID]
+	if run == nil || !run.staged || run.checks[key.hash] != check {
+		return os.ErrClosed
+	}
+	if size > run.reserved-run.materialized {
+		return fmt.Errorf("%w: weight %s exceeds run reservation", domain.ErrPrecondition, key.hash)
+	}
+	check.size = size
+	run.materialized += size
+	return nil
+}
+
+func (c *weightCheckCache) discard(key pendingWeight, check *weightCheck) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	run := c.runs[key.runID]
+	if run != nil && run.checks[key.hash] == check {
+		// A repaired blob can change the size of the entire reservation.
+		if run.staged || len(run.checks) == 1 {
+			c.dropLocked(key.runID)
+			return
+		}
+		delete(run.checks, key.hash)
+	}
+}
+
+func (c *weightCheckCache) dropLocked(id string) {
+	if run := c.runs[id]; run != nil {
+		run.timer.Stop()
+		delete(c.runs, id)
+		if run.waiter != nil {
+			c.removeWaiterLocked(run, os.ErrClosed)
+		}
+		if run.staged {
+			if err := os.RemoveAll(filepath.Join(c.root, id)); err != nil {
+				slog.Warn("remove weight retry files", "run_id", id, "error", err)
+			}
+			c.used -= run.reserved
+		}
+		c.grantWaitersLocked()
+	}
+}
+
+func (c *weightCheckCache) dropRun(id string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.dropLocked(id)
+}
+
+func (c *weightCheckCache) clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for len(c.waiters) > 0 {
+		c.removeWaiterLocked(c.runs[c.waiters[0].runID], os.ErrClosed)
+	}
+	for id := range c.runs {
+		c.dropLocked(id)
+	}
+	if err := os.Remove(c.root); err != nil && !errors.Is(err, os.ErrNotExist) {
+		slog.Warn("remove weight retry root", "error", err)
+	}
+}
+
+// Only a fresh, single digest can return the shared inode. Hand it directly
+// to the original waiter. A detached check must verify its own private bytes.
+func (w *Worker) resolveWeight(ctx context.Context, key pendingWeight, hashes []string, fresh func(string) (syncer.VerifiedBlob, error)) (syncer.VerifiedBlob, error) {
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return syncer.VerifiedBlob{}, err
+		}
+		if w.lifeCtx.Err() != nil {
+			return syncer.VerifiedBlob{}, os.ErrClosed
+		}
+		check, loaded := w.weightChecks.acquire(key)
+		var direct chan syncer.VerifiedBlob
+		if !loaded {
+			if fresh != nil {
+				direct = make(chan syncer.VerifiedBlob)
+			}
+			if !w.goTracked(func() {
+				defer close(check.done)
+				if len(hashes) == 0 {
+					check.hashes = []string{key.hash}
+				} else {
+					check.hashes = slices.Clone(hashes)
+				}
+				check.blob, check.err = w.checkWeight(ctx, key, check, hashes, fresh, direct)
+				// A slow oversized digest set would time out on every RPC if we
+				// discarded its permanent refusal along with transient errors.
+				if check.err != nil && !errors.Is(check.err, errWeightRetryExceedsLimit) {
+					w.weightChecks.discard(key, check)
+				}
+			}) {
+				check.err = os.ErrClosed
+				w.weightChecks.discard(key, check)
+				close(check.done)
+			}
+		}
+		var blob syncer.VerifiedBlob
+		select {
+		case <-ctx.Done():
+			return syncer.VerifiedBlob{}, ctx.Err()
+		case blob = <-direct:
+			<-check.done
+			w.weightChecks.discard(key, check)
+		case <-check.done:
+			if check.err != nil {
+				return syncer.VerifiedBlob{}, check.err
+			}
+			blob = check.blob
+			if blob.Path == "" {
+				continue // another caller took the fresh result
+			}
+		}
+		info, err := os.Lstat(blob.Path)
+		if err == nil && info.Mode().IsRegular() && info.Mode().Perm() == 0444 && os.SameFile(blob.Info, info) &&
+			info.Size() == blob.Info.Size() && info.ModTime().Equal(blob.Info.ModTime()) {
+			return blob, nil
+		}
+		w.weightChecks.discard(key, check)
+		if errors.Is(err, os.ErrNotExist) {
+			return syncer.VerifiedBlob{}, fmt.Errorf("%w: blob %s", domain.ErrNotFound, key.hash)
+		}
+		if err != nil {
+			return syncer.VerifiedBlob{}, err
+		}
+		if !loaded && info.Mode().Perm() != 0444 {
+			return syncer.VerifiedBlob{}, fmt.Errorf("%w: weight blob %s did not retain mode 0444 after verification", domain.ErrPrecondition, key.hash)
+		}
+	}
+	return syncer.VerifiedBlob{}, fmt.Errorf("%w: weight blob %s changed during verification", domain.ErrPrecondition, key.hash)
+}
+
+func (w *Worker) checkWeight(caller context.Context, key pendingWeight, check *weightCheck, hashes []string, fresh func(string) (syncer.VerifiedBlob, error), direct chan<- syncer.VerifiedBlob) (syncer.VerifiedBlob, error) {
+	var total int64
+	if fresh != nil {
+		value, err, _ := w.refVerify.Do(key.hash, func() (any, error) { return fresh(key.hash) })
+		if err != nil {
+			return syncer.VerifiedBlob{}, err
+		}
+		select {
+		case direct <- value.(syncer.VerifiedBlob):
+			return syncer.VerifiedBlob{}, nil
+		case <-caller.Done():
+			total = value.(syncer.VerifiedBlob).Info.Size()
+			// The shared hash gives no custody of these bytes. Verify the
+			// private clone or copy independently before retaining it.
+		}
+	}
+
+	// Wait for the entire set before taking any verification slots. Otherwise
+	// queued runs can occupy the slots needed by the current reservation.
+	if fresh == nil {
+		var err error
+		total, err = w.weightSetBytes(w.lifeCtx, key.runID, hashes)
+		if err != nil {
+			return syncer.VerifiedBlob{}, err
+		}
+	}
+	if err := w.weightChecks.reserveRun(w.lifeCtx, key.runID, total); err != nil {
+		return syncer.VerifiedBlob{}, err
+	}
+	ctx, cancel := context.WithTimeout(w.lifeCtx, weightHashTimeout)
+	defer cancel()
+	// Leave half the verification slots available for fresh work.
+	select {
+	case w.weightChecks.admission <- struct{}{}:
+		defer func() { <-w.weightChecks.admission }()
+	case <-ctx.Done():
+		return syncer.VerifiedBlob{}, ctx.Err()
+	}
+	select {
+	case w.verifySlots <- struct{}{}:
+		defer func() { <-w.verifySlots }()
+	case <-ctx.Done():
+		return syncer.VerifiedBlob{}, ctx.Err()
+	}
+	dir := filepath.Join(w.weightChecks.root, key.runID)
+	return w.blobs.MaterializeVerified(ctx, key.hash, dir, func(size int64) error {
+		return w.weightChecks.admit(key, check, size)
+	})
+}
+
+// PrepareWeightsDirWith validates every hash before calling the resolver.
+// Once reserved, earlier digests can outlive their shared cache entries.
+func (w *Worker) weightSetBytes(ctx context.Context, runID string, hashes []string) (int64, error) {
+	c := &w.weightChecks
+	c.mu.Lock()
+	run := c.runs[runID]
+	if run != nil && run.staged {
+		total := run.reserved
+		c.mu.Unlock()
+		return total, nil
+	}
+	c.mu.Unlock()
+	var total int64
+	for _, hash := range hashes {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		info, err := os.Lstat(filepath.Join(w.root, "cache", "blobs", hash))
+		if errors.Is(err, os.ErrNotExist) || (err == nil && !info.Mode().IsRegular()) {
+			return 0, fmt.Errorf("%w: blob %s", domain.ErrNotFound, hash)
+		}
+		if err != nil {
+			return 0, err
+		}
+		if info.Size() > c.limit-total {
+			// A bloated cache entry must be repaired before we can refuse
+			// the run. Hash without consuming any private staging space.
+			return w.verifiedWeightSetBytes(hashes)
+		}
+		total += info.Size()
+	}
+	return total, nil
+}
+
+func (w *Worker) verifiedWeightSetBytes(hashes []string) (int64, error) {
+	var total int64
+	var overflow bool
+	for _, hash := range hashes {
+		blob, err := w.hashBlob(hash)
+		if err != nil {
+			return 0, err
+		}
+		if blob.Info.Size() > math.MaxInt64-total {
+			overflow = true
+			continue // Still check remaining blobs for corruption.
+		}
+		total += blob.Info.Size()
+	}
+	if overflow {
+		return 0, errWeightRetryExceedsLimit
+	}
+	return total, nil
+}
+
+func (w *Worker) hashBlob(hash string) (syncer.VerifiedBlob, error) {
+	verifyCtx, cancel := context.WithTimeout(w.lifeCtx, weightHashTimeout)
+	defer cancel()
+	select {
+	case w.verifySlots <- struct{}{}:
+		defer func() { <-w.verifySlots }()
+	case <-verifyCtx.Done():
+		return syncer.VerifiedBlob{}, verifyCtx.Err()
+	}
+	return w.blobs.Verify(verifyCtx, hash)
+}
+
 // verifiedBlob shares one hash of a blob between concurrent dispatches. A caller that gives up
 // does not fail the others, and Shutdown stops the hash.
 func (w *Worker) verifiedBlob(ctx context.Context, sha256 string) (string, error) {
 	result := w.refVerify.DoChan(sha256, func() (any, error) {
-		return w.blobs.VerifiedPath(w.lifeCtx, sha256)
+		return w.hashBlob(sha256)
 	})
 	select {
 	case res := <-result:
-		path, _ := res.Val.(string)
-		return path, res.Err
+		if res.Err != nil {
+			return "", res.Err
+		}
+		return res.Val.(syncer.VerifiedBlob).Path, nil
 	case <-ctx.Done():
 		return "", ctx.Err()
 	}
@@ -695,7 +1306,7 @@ func (w *Worker) awaitShim(ctx context.Context, dir string, state RunStateFile, 
 			if err != nil {
 				return transport.DispatchResponse{}, err
 			}
-			if current.StateSeq > state.StateSeq {
+			if current.StateSeq > state.StateSeq || current.PGID > 0 {
 				return w.dispatchResponse(current, false), nil
 			}
 			return w.shimLaunchFailed(dir, current, fmt.Errorf("shim exited before recording workload state: %v", shimErr))
@@ -708,7 +1319,7 @@ func (w *Worker) shimLaunchFailed(dir string, state RunStateFile, err error) (tr
 		RunID: state.RunID, ExitCode: -1, EndedAt: time.Now().UTC(),
 		FailureReason: err.Error(),
 	}
-	if err := finishRun(dir, state, exit); err != nil {
+	if err := publishRunExit(dir, state, exit, 0); err != nil && !errors.Is(err, os.ErrExist) {
 		return transport.DispatchResponse{}, err
 	}
 	state, _, err = readRun(dir, state.RunID)
@@ -722,20 +1333,23 @@ func (w *Worker) dispatchResponse(state RunStateFile, existed bool) transport.Di
 	}
 }
 
-// A retry must not move the first request's timestamp past leader exit.
+// The run mutex serializes writers. Keep the first marker immutable:
+// its mtime determines whether the leader had already exited. Retries
+// publish only a tighter deadline, including for survivor-only cancels.
 func createCancelMarker(path string, deadline time.Time) error {
-	marker, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if errors.Is(err, os.ErrExist) {
-		return nil
-	}
-	if err != nil {
+	if info, err := os.Lstat(path); err == nil {
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("invalid cancel marker %s", path)
+		}
+		current, err := cancelDeadline(filepath.Dir(path))
+		if err != nil || !deadline.Before(current) {
+			return err
+		}
+		path = filepath.Join(filepath.Dir(path), deadlineFile)
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := json.NewEncoder(marker).Encode(cancelMarker{DeadlineAt: deadline}); err != nil {
-		marker.Close()
-		return err
-	}
-	return marker.Close()
+	return writeJSONAtomic(path, cancelMarker{DeadlineAt: deadline})
 }
 
 func (w *Worker) Cancel(ctx context.Context, id string, req transport.CancelRequest) (transport.CancelResponse, error) {
@@ -747,8 +1361,8 @@ func (w *Worker) Cancel(ctx context.Context, id string, req transport.CancelRequ
 	if err := ctx.Err(); err != nil {
 		return response, err
 	}
-	lock, _ := w.runLocks.LoadOrStore(id, &sync.Mutex{})
-	runLock := lock.(*sync.Mutex)
+	runLock := w.retainRunMutex(id)
+	defer w.releaseRunMutex(id)
 	runLock.Lock()
 
 	state, err := currentRunState(dir, id)
@@ -774,12 +1388,33 @@ func (w *Worker) Cancel(ctx context.Context, id string, req transport.CancelRequ
 		timeout = time.Duration(min(int64(req.TimeoutSeconds), maxCancelSeconds)) * time.Second
 	}
 	deadline := time.Now().Add(timeout)
-	if state.PID == 0 || live {
-		if err := createCancelMarker(filepath.Join(dir, cancelFile), deadline); err != nil {
+	prior, err := cancelDeadline(dir)
+	if err != nil {
+		runLock.Unlock()
+		return response, err
+	}
+	if !prior.IsZero() && prior.Before(deadline) {
+		deadline = prior
+	}
+	name := cancelFile
+	if state.PID != 0 && !live && !state.CancelRequested {
+		// A late cancel affects only verified survivors. Record its deadline
+		// before joining an existing escalation, too.
+		name = drainFile
+		live, err = hostProcesses.liveWorkloadGroup(dir, state)
+		if err != nil {
 			runLock.Unlock()
 			return response, err
 		}
 	}
+	if state.PID == 0 || live || state.CancelRequested {
+		err = createCancelMarker(filepath.Join(dir, name), deadline)
+		if err != nil && !isPublished(err) {
+			runLock.Unlock()
+			return response, err
+		}
+	}
+	syncErr := err
 	esc, err := w.startCancelEscalation(id, dir, state, deadline)
 	runLock.Unlock()
 	if err != nil {
@@ -789,7 +1424,7 @@ func (w *Worker) Cancel(ctx context.Context, id string, req transport.CancelRequ
 	select {
 	case <-esc.done:
 		response.Status, response.StateSeq = esc.state.Status, esc.state.StateSeq
-		return response, esc.err
+		return response, errors.Join(syncErr, esc.err)
 	case <-ctx.Done():
 		// Caller disconnected; background escalation continues independently on w.lifeCtx.
 		return response, ctx.Err()
@@ -833,15 +1468,24 @@ func (p processTable) cancelWorkload(ctx context.Context, dir string, state RunS
 	delay := firstPoll
 	poll := time.NewTimer(delay)
 	defer poll.Stop()
-	startup := time.NewTimer(shimWait)
+	startup := time.NewTimer(time.Until(esc.currentDeadline()))
 	defer startup.Stop()
 	id := state.RunID
 	for state.PGID == 0 && !state.Status.IsTerminal() {
 		select {
 		case <-ctx.Done():
 			return state, ctx.Err()
+		case <-esc.reset:
+			startup.Reset(time.Until(esc.currentDeadline()))
 		case <-startup.C:
-			return readRunState(dir, id)
+			current, err := readRunState(dir, id)
+			if err != nil || current.Status.IsTerminal() {
+				return current, err
+			}
+			if current.PGID == 0 {
+				return current, fmt.Errorf("waiting for workload group: %w", context.DeadlineExceeded)
+			}
+			state = current
 		case <-poll.C:
 			delay = nextPoll(delay)
 			poll.Reset(delay)
@@ -859,17 +1503,6 @@ func (p processTable) cancelWorkload(ctx context.Context, dir string, state RunS
 		return state, err
 	} else if !live {
 		return awaitTerminal(ctx, dir, id)
-	}
-	// A late cancel owns the group's timeout too, but must never mark
-	// an already exited (possibly unreaped) leader as cancelled.
-	if marked, err := cancelRequestedBefore(dir, time.Time{}); err != nil {
-		return state, err
-	} else if !marked {
-		path := filepath.Join(dir, drainFile)
-		if err := createCancelMarker(path, esc.currentDeadline()); err != nil {
-			return state, err
-		}
-		// The shim removes the marker after draining, even if this Worker stops.
 	}
 	if err := signalGroup(state.PGID, syscall.SIGTERM); err != nil {
 		return state, err
@@ -977,4 +1610,123 @@ func (w *Worker) UploadTreeTar(ctx context.Context, hash string, r io.Reader) er
 func (w *Worker) UploadBlob(ctx context.Context, hash string, r io.Reader) error {
 	_, err := w.blobs.Put(ctx, hash, r)
 	return err
+}
+
+// Scratch names come from MkdirTemp/CreateTemp, except detached dataset
+// generations. Never enter a published run or a resumable incoming dataset.
+var scratchName = regexp.MustCompile(`^\.(run|perilea-stage|blob|env)-[0-9]+$`)
+var detachedDataset = regexp.MustCompile(`^\.deleting-[a-f0-9]{64}-[A-Z2-7]{26,}$`)
+
+func cleanCrashStaging(runs, trees, blobs, envs, datasets string) {
+	sweepScratch(runs, ".run-", true)
+	if !realDirectory(filepath.Dir(trees)) {
+		return
+	}
+	// A tree stage has no hash in its name. Any outstanding tree writer
+	// makes ownership ambiguous. The blob cache locks its directory.
+	if realDirectory(trees) && cacheQuiescent(trees) {
+		sweepScratch(trees, ".perilea-stage-", true)
+	}
+	if realDirectory(blobs) {
+		if lease, err := lockRun(blobs); err == nil {
+			sweepScratch(blobs, ".blob-", false)
+			lease.Close()
+		}
+	}
+	if realDirectory(envs) {
+		if cacheQuiescent(envs) {
+			sweepScratch(envs, ".env-", false)
+		}
+		entries, _ := os.ReadDir(envs)
+		for _, entry := range entries {
+			hash, ok := strings.CutSuffix(entry.Name(), ".project")
+			if !ok || !entry.IsDir() || !assetHash.MatchString(hash) {
+				continue
+			}
+			// uv can inherit this lock across daemon death.
+			lock := filepath.Join(envs, hash+".lock")
+			if !freeCacheLock(lock) {
+				continue
+			}
+			sweepScratch(filepath.Join(envs, entry.Name()), ".env-", false)
+		}
+	}
+	if realDirectory(datasets) {
+		entries, _ := os.ReadDir(datasets)
+		for _, entry := range entries {
+			if entry.IsDir() && domain.ValidAssetName(entry.Name()) {
+				sweepScratch(filepath.Join(datasets, entry.Name()), ".deleting-", true)
+			}
+		}
+	}
+}
+
+func realDirectory(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.IsDir()
+}
+
+func freeCacheLock(path string) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	f, err := lockRun(path)
+	if err != nil {
+		return false
+	}
+	return f.Close() == nil
+}
+
+func cacheQuiescent(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".lock") && !freeCacheLock(filepath.Join(dir, entry.Name())) {
+			return false
+		}
+	}
+	return true
+}
+
+func sweepScratch(dir, prefix string, directories bool) {
+	if !realDirectory(dir) {
+		return
+	}
+	entries, _ := os.ReadDir(dir)
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, prefix) || (!scratchName.MatchString(name) && !detachedDataset.MatchString(name)) {
+			continue
+		}
+		if entry.IsDir() != directories || (!directories && !entry.Type().IsRegular()) {
+			continue
+		}
+		path := filepath.Join(dir, name)
+		lease, err := lockRun(path)
+		if err != nil {
+			continue
+		}
+		_ = removeStaging(path)
+		lease.Close()
+	}
+}
+
+// Archived directory modes can prevent unlinking children. Restore
+// directory permissions only: staged files may be hard links to live inputs.
+func removeStaging(path string) error {
+	if err := os.RemoveAll(path); !errors.Is(err, fs.ErrPermission) {
+		return err
+	}
+	if err := filepath.WalkDir(path, func(name string, entry fs.DirEntry, err error) error {
+		if err != nil || !entry.IsDir() {
+			return err
+		}
+		return os.Chmod(name, 0700)
+	}); err != nil {
+		return err
+	}
+	return os.RemoveAll(path)
 }

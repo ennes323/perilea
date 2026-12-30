@@ -5,15 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"math/big"
 	"reflect"
-	"regexp"
 	"slices"
 	"strings"
 
 	"github.com/ennes323/perilea/internal/domain"
 )
-
-var designPlaceholder = regexp.MustCompile(`\${PERILEA_[A-Za-z0-9_]+}|{([^{}]+)}`)
 
 func requiredMetricNames(r *domain.PlanResearchSpec) []string {
 	names := slices.Clone(r.RequiredMetrics)
@@ -39,14 +37,6 @@ func designValue(v any) string {
 }
 
 func canonicalEqual(a, b any) bool { return designValue(a) == designValue(b) }
-
-// Design finding kinds that internal/domain does not declare yet.
-const (
-	// DesignFindingUnknownChangedVarsCandidate marks a changed_vars_by_arm entry for no declared arm or variant.
-	DesignFindingUnknownChangedVarsCandidate domain.DesignFindingKind = "changed_vars_unknown_candidate"
-	// DesignFindingAcceptanceNoCandidates marks baseline acceptance criteria with no candidate besides the baseline.
-	DesignFindingAcceptanceNoCandidates domain.DesignFindingKind = "acceptance_no_candidates"
-)
 
 // VerifyPlanPreSubmit checks declared intent without blocking plan execution.
 func VerifyPlanPreSubmit(spec domain.PlanSpec, baselineDrifts []domain.BriefCodeDrift) *domain.PlanDesignVerification {
@@ -99,32 +89,35 @@ func preSubmit(spec domain.PlanSpec, driftFindings []domain.DesignFinding) *doma
 	add := func(f domain.DesignFinding) {
 		f.Phase = v.Phase
 		v.Findings = append(v.Findings, f)
-		if f.Kind != DesignFindingAcceptanceNoCandidates {
+		if f.Kind != domain.DesignFindingAcceptanceNoCandidates {
 			v.Status = domain.DesignVerificationMismatch
 		}
 	}
 	candidates := planCandidates(spec)
 	if budget := r.ResourceBudget; budget != nil {
-		cells := len(candidates)
+		// Historical and standalone design checks may predate admission limits.
+		cells := big.NewInt(int64(len(candidates)))
 		for _, axis := range spec.Matrix {
-			cells *= len(axis)
+			cells.Mul(cells, big.NewInt(int64(len(axis))))
 		}
-		total, gpu := 0, 0
+		total, gpu := new(big.Int), new(big.Int)
+		one := big.NewInt(1)
 		for _, step := range spec.Steps {
-			slots := 1
+			slots := one
 			if step.EffectiveScope() == domain.PlanSlotScopeMatrix {
 				slots = cells
 			}
-			total += slots
+			total.Add(total, slots)
 			if step.GPUs > 0 {
-				gpu += slots
+				gpu.Add(gpu, slots)
 			}
 		}
 		for _, limit := range []struct {
-			key            string
-			count, maximum int
+			key     string
+			count   *big.Int
+			maximum int
 		}{{"max_runs", total, budget.MaxRuns}, {"max_gpu_runs", gpu, budget.MaxGPURuns}} {
-			if limit.maximum > 0 && limit.count > limit.maximum {
+			if limit.maximum > 0 && limit.count.Cmp(big.NewInt(int64(limit.maximum))) > 0 {
 				add(domain.DesignFinding{Kind: domain.DesignFindingResourceBudgetExceeded, Key: limit.key,
 					Expected: fmt.Sprint(limit.maximum), Observed: fmt.Sprint(limit.count),
 					Message: fmt.Sprintf("plan requires %d slots exceeding %s of %d", limit.count, limit.key, limit.maximum)})
@@ -160,7 +153,7 @@ func preSubmit(spec domain.PlanSpec, driftFindings []domain.DesignFinding) *doma
 	}
 	for _, name := range slices.Sorted(maps.Keys(r.ChangedVarsByArm)) {
 		if !slices.Contains(candidates, name) {
-			f := domain.DesignFinding{Kind: DesignFindingUnknownChangedVarsCandidate, Message: fmt.Sprintf("changed_vars_by_arm names %q, which the plan does not declare", name)}
+			f := domain.DesignFinding{Kind: domain.DesignFindingUnknownChangedVarsCandidate, Message: fmt.Sprintf("changed_vars_by_arm names %q, which the plan does not declare", name)}
 			if spec.HasArms() {
 				f.ArmName = name
 			} else {
@@ -179,12 +172,8 @@ func preSubmit(spec domain.PlanSpec, driftFindings []domain.DesignFinding) *doma
 			commands = append(commands, arm.ExtraArgs[s.Name])
 		}
 		for _, command := range commands {
-			for _, arg := range command {
-				for _, match := range designPlaceholder.FindAllStringSubmatch(arg, -1) {
-					if match[1] != "" {
-						wired[match[1]] = true
-					}
-				}
+			for _, key := range domain.ExtractCommandPlaceholders(command) {
+				wired[key] = true
 			}
 		}
 	}
@@ -266,7 +255,7 @@ func preSubmit(spec domain.PlanSpec, driftFindings []domain.DesignFinding) *doma
 	}
 	if r.Baseline != "" && slices.ContainsFunc(r.AcceptanceCriteria, func(c domain.PlanAcceptanceCriterion) bool { return c.AgainstBaseline }) &&
 		len(candidates) > 0 && !slices.ContainsFunc(candidates, func(name string) bool { return name != r.Baseline }) {
-		add(domain.DesignFinding{Kind: DesignFindingAcceptanceNoCandidates, VariantName: r.Baseline, Message: fmt.Sprintf("baseline %q is the only candidate, so no against_baseline acceptance criterion can be evaluated", r.Baseline)})
+		add(domain.DesignFinding{Kind: domain.DesignFindingAcceptanceNoCandidates, VariantName: r.Baseline, Message: fmt.Sprintf("baseline %q is the only candidate, so no against_baseline acceptance criterion can be evaluated", r.Baseline)})
 	}
 	return v
 }
@@ -287,8 +276,9 @@ func metricSteps(spec domain.PlanSpec) []string {
 			upstream[name] = true
 		}
 		for _, ref := range s.Uses {
-			name, _, _ := domain.ParseUseRef(ref)
-			upstream[name] = true
+			if use, ok := domain.ParseUseRef(ref); ok && use.Kind == domain.UseRefStep {
+				upstream[use.Step] = true
+			}
 		}
 	}
 	return slices.DeleteFunc(steps, func(name string) bool { return upstream[name] })
@@ -438,12 +428,21 @@ func verifyObserved(v *domain.PlanDesignVerification, spec domain.PlanSpec, in o
 	// A sibling step can supply a missing key, but cannot override a reported value.
 	coverage := map[verifyCell]map[string]any{}
 	var eligible []Observation
+	var terminalFailure, active bool
 	type obsKey struct{ plan, slot, run string }
 	seen := map[obsKey]bool{}
 	var runs []domain.Run
 	for _, o := range in.observations {
 		run := o.Run
-		if run.Scope != domain.RunScopeMatrix || run.SupersededBy != "" || run.Status != domain.RunStatusSucceeded || seen[obsKey{o.PlanID, o.SlotID, run.ID}] {
+		if run.Scope != domain.RunScopeMatrix || run.SupersededBy != "" || seen[obsKey{o.PlanID, o.SlotID, run.ID}] {
+			continue
+		}
+		if run.Status != domain.RunStatusSucceeded {
+			if run.Status.IsTerminal() {
+				terminalFailure = true
+			} else {
+				active = true
+			}
 			continue
 		}
 		seen[obsKey{o.PlanID, o.SlotID, run.ID}] = true
@@ -481,10 +480,33 @@ func verifyObserved(v *domain.PlanDesignVerification, spec domain.PlanSpec, in o
 			maps.Copy(coverage[c], config)
 		}
 	}
-	if len(eligible) == 0 {
+	if len(eligible) == 0 && (!terminalFailure || active) {
 		return v
 	}
 	v.Phase = "observed"
+	if len(eligible) == 0 {
+		v.Findings = append(v.Findings, domain.DesignFinding{Kind: domain.DesignFindingNoSucceededRuns, Phase: v.Phase, Message: "No current matrix run succeeded."})
+	} else if !active || terminalFailure {
+		// Count distinct candidate/coordinate/step combinations. Expected counts
+		// come from the immutable spec even when a blocked slot has no run.
+		expected := big.NewInt(int64(len(planCandidates(spec))))
+		for _, axis := range spec.Matrix {
+			expected.Mul(expected, big.NewInt(int64(len(axis))))
+		}
+		observedSteps := make(map[string]map[verifyCell]bool)
+		for i, o := range eligible {
+			if observedSteps[o.StepName] == nil {
+				observedSteps[o.StepName] = map[verifyCell]bool{}
+			}
+			observedSteps[o.StepName][cells[i]] = true
+		}
+		for _, step := range spec.Steps {
+			got := len(observedSteps[step.Name])
+			if step.EffectiveScope() == domain.PlanSlotScopeMatrix && expected.Cmp(big.NewInt(int64(got))) > 0 {
+				v.Findings = append(v.Findings, domain.DesignFinding{Kind: domain.DesignFindingIncompleteCells, Phase: v.Phase, StepName: step.Name, Expected: expected.String(), Observed: fmt.Sprint(got), Message: fmt.Sprintf("step %q has succeeded runs in %d of %s expected cells", step.Name, got, expected)})
+			}
+		}
+	}
 	v.CheckedRuns = len(eligible)
 	v.CellsTotal = len(coverage)
 	for _, keys := range coverage {
@@ -602,7 +624,7 @@ func verifyObserved(v *domain.PlanDesignVerification, spec domain.PlanSpec, in o
 		}
 	}
 	skipped := false
-	if len(r.AcceptanceCriteria) > 0 {
+	if len(eligible) > 0 && len(r.AcceptanceCriteria) > 0 {
 		skipped = evaluateAcceptance(v, spec, in, targets, flat)
 	}
 	v.Status = domain.DesignVerificationPass
@@ -611,7 +633,9 @@ func verifyObserved(v *domain.PlanDesignVerification, spec domain.PlanSpec, in o
 	}
 	for _, f := range v.Findings {
 		switch f.Kind {
-		case domain.DesignFindingConfigUnreported, domain.DesignFindingConfigKeyUnreported, domain.DesignFindingOperatingPointUnverified, DesignFindingAcceptanceNoCandidates:
+		case domain.DesignFindingConfigUnreported, domain.DesignFindingConfigKeyUnreported,
+			domain.DesignFindingOperatingPointUnverified, domain.DesignFindingAcceptanceNoCandidates,
+			domain.DesignFindingNoSucceededRuns, domain.DesignFindingIncompleteCells:
 			v.Status = domain.DesignVerificationUnverified
 			continue
 		}
@@ -622,8 +646,8 @@ func verifyObserved(v *domain.PlanDesignVerification, spec domain.PlanSpec, in o
 }
 
 // evaluateAcceptance checks each criterion on the newest row of each candidate, step, and group.
-// A research baseline names an arm first in a Named Arm plan. It reports whether an exploratory
-// sweep left an against_baseline criterion unevaluated.
+// A research baseline names an arm first in a Named Arm plan. The return
+// value indicates that a relative criterion could not be verified.
 func evaluateAcceptance(v *domain.PlanDesignVerification, spec domain.PlanSpec, in observed, targets []string, flat *flatCache) (skipped bool) {
 	r := spec.Research
 	arms := spec.HasArms()
@@ -646,7 +670,7 @@ func evaluateAcceptance(v *domain.PlanDesignVerification, spec domain.PlanSpec, 
 		}
 	}
 	base, isBase := selector.resolve(rows)
-	applyBaseline(rows, base)
+
 	err := in.acceptErr
 	if err == nil && !finiteStats(rows) {
 		err = errNotCanonical
@@ -665,7 +689,7 @@ func evaluateAcceptance(v *domain.PlanDesignVerification, spec domain.PlanSpec, 
 			step = targets[0]
 		}
 		for _, name := range candidates {
-			var picked, own []int
+			var picked []int
 			groups := map[string]bool{}
 			for i, row := range rows {
 				group := domain.CanonicalGroupValuesKey(row.GroupValues)
@@ -673,17 +697,13 @@ func evaluateAcceptance(v *domain.PlanDesignVerification, spec domain.PlanSpec, 
 					continue
 				}
 				groups[group] = true
-				if !isBase[i] {
+				// A query-selected reference group still has an absolute verdict.
+				if !isBase[i] || (len(candidates) == 1 && !c.AgainstBaseline && (r.Baseline == "" || name == r.Baseline)) {
 					picked = append(picked, i)
-				} else {
-					own = append(own, i)
 				}
 			}
 			if len(picked) == 0 {
 				switch {
-				case name == r.Baseline && !c.AgainstBaseline && len(candidates) == 1 && len(own) > 0:
-					// A baseline that is the only candidate meets an absolute criterion on its own rows.
-					picked = own
 				case name == r.Baseline && (!selector.grouped || len(groups) > 0):
 					continue
 				default:
@@ -736,18 +756,42 @@ func evaluateAcceptance(v *domain.PlanDesignVerification, spec domain.PlanSpec, 
 					})
 				case err != nil:
 					result.Message = err.Error()
-				case step != "" && ok && (!c.AgainstBaseline || stat.Delta != nil):
+				case step != "" && ok:
 					value := stat.Mean
+					prefix := ""
 					if c.AgainstBaseline {
-						value = *stat.Delta
-						result.BaselineValue = &baseStat.Mean
+						candidate := collapseCells(rows[i], stat, nil)
+						var baseline domain.CompareMetricCellBreakdown
+						if base[i] >= 0 {
+							baseline = collapseCells(rows[base[i]], baseStat, nil)
+						}
+						pair, _, valid := pairedMeanDelta(candidate, baseline)
+						if !valid || pair.PairedCellCount == 0 {
+							result.Message = fmt.Sprintf("%s has no usable paired baseline observations", c.Metric)
+							v.AcceptanceResults = append(v.AcceptanceResults, result)
+							skipped = true
+							continue
+						}
+						value = pair.PairedMeanDelta
+						means := make([]float64, len(pair.Cells))
+						for j, cell := range pair.Cells {
+							means[j] = cell.BaselineValue
+						}
+						baselineMean, _, _, _ := summarizeNumbers(means)
+						result.BaselineValue = &baselineMean
+						if len(pair.UnpairedBaselineCells)+len(pair.UnpairedCandidateCells) > 0 {
+							prefix = fmt.Sprintf("partial overlap (%d matched cells) ", pair.PairedCellCount)
+						}
 					}
 					result.ObservedValue = &value
-					result.Message = fmt.Sprintf("%s %g %s %g", c.Metric, value, c.Comparator, c.Threshold)
+					result.Message = prefix + fmt.Sprintf("%s %g %s %g", c.Metric, value, c.Comparator, c.Threshold)
 					result.Status = "failed"
 					if meetsThreshold(c, value) {
 						result.Status = "passed"
 					}
+				}
+				if c.AgainstBaseline && result.Status == "unverified" {
+					skipped = true
 				}
 				v.AcceptanceResults = append(v.AcceptanceResults, result)
 			}

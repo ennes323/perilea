@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,6 +35,7 @@ type assetSource struct {
 	dataset  domain.DatasetSpec
 	repoPath string
 	artifact domain.RunDep
+	fileName string
 }
 
 type prepareError struct {
@@ -52,10 +54,16 @@ type assetResult struct {
 	Warnings         []string
 }
 
+// A cached failure explains a blocked preparation, but is not a new RPC.
+type prepareBackoffError struct{ error }
+
+func (e *prepareBackoffError) Unwrap() error { return e.error }
+
 type prepareJob struct {
-	done   chan struct{}
-	result assetResult
-	err    error
+	retired bool // protected by prepareCoordinator.mu
+	done    chan struct{}
+	result  assetResult
+	err     error
 }
 
 type prepareFailure struct {
@@ -111,7 +119,7 @@ func (c *prepareCoordinator) ensure(ctx context.Context, node domain.Node, key s
 	}
 	job, backoffErr := c.start(node, key, src, explicit)
 	if backoffErr != nil {
-		return assetResult{}, backoffErr
+		return assetResult{}, &prepareBackoffError{backoffErr}
 	}
 	if job == nil {
 		return assetResult{}, c.ctx.Err()
@@ -134,6 +142,15 @@ func preparationKey(node domain.Node, key scheduler.AssetKey, src assetSource) p
 	return prepareKey{node.ID, key}
 }
 
+// Keep one remote writer for a generation, but a failed source must not
+// suppress another directory with the same name and manifest.
+func failureKey(node domain.Node, key scheduler.AssetKey, src assetSource) prepareKey {
+	if node.Mode.IsRemote() && key.Kind == scheduler.AssetKindDataset {
+		key.ID = fmt.Sprintf("source:%x", sha256.Sum256(fmt.Appendf(nil, "%q/%#v", key.ID, src.dataset)))
+	}
+	return preparationKey(node, key, src)
+}
+
 func (c *prepareCoordinator) start(node domain.Node, key scheduler.AssetKey, src assetSource, explicit bool) (*prepareJob, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -141,14 +158,18 @@ func (c *prepareCoordinator) start(node domain.Node, key scheduler.AssetKey, src
 		return nil, nil
 	}
 	k := preparationKey(node, key, src)
+	backoff := failureKey(node, key, src)
 	if explicit {
 		delete(c.failures, k)
+		delete(c.failures, backoff)
 	}
 	if job := c.jobs[node.ID][k.key]; job != nil {
 		return job, nil
 	}
-	if failure := c.failures[k]; failure != nil && c.hub.cfg.Clock().Before(failure.until) {
-		return nil, failure.err
+	for _, key := range []prepareKey{k, backoff} {
+		if failure := c.failures[key]; failure != nil && c.hub.cfg.Clock().Before(failure.until) {
+			return nil, failure.err
+		}
 	}
 	slots, ok := c.slots[node.ID]
 	if !ok {
@@ -170,17 +191,32 @@ func (c *prepareCoordinator) start(node domain.Node, key scheduler.AssetKey, src
 	c.wg.Go(func() {
 		select {
 		case slot <- struct{}{}:
-			job.result, job.err = c.hub.prepareAsset(c.ctx, node, key, src)
-			<-slot
+			release := sync.OnceFunc(func() { <-slot })
+			job.result, job.err = c.hub.prepareAsset(c.ctx, node, key, src, release)
+			release()
 		case <-c.ctx.Done():
 			job.err = c.ctx.Err()
 		}
-		c.finish(k, job, prepareKey{node.ID, key})
+		c.finish(k, job, prepareKey{node.ID, key}, backoff)
 	})
 	return job, nil
 }
 
-func (c *prepareCoordinator) finish(key prepareKey, job *prepareJob, eventKey prepareKey) {
+// Keep admission and waiters for jobs already in flight. Their completion
+// must not recreate backoff for an endpoint that can never be scheduled.
+func (c *prepareCoordinator) retireNode(id string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, job := range c.jobs[id] {
+		job.retired = true
+	}
+	maps.DeleteFunc(c.failures, func(k prepareKey, _ *prepareFailure) bool { return k.nodeID == id })
+	if len(c.jobs[id]) == 0 {
+		delete(c.slots, id)
+	}
+}
+
+func (c *prepareCoordinator) finish(key prepareKey, job *prepareJob, eventKey, backoff prepareKey) {
 	verifyOnly := key != eventKey
 	if !verifyOnly && job.err == nil && key.key.Kind == scheduler.AssetKindDataset {
 		if err := c.hub.saveDatasetWarnings(key, job.result.Warnings); err != nil {
@@ -200,22 +236,32 @@ func (c *prepareCoordinator) finish(key prepareKey, job *prepareJob, eventKey pr
 	delete(c.jobs[key.nodeID], key.key)
 	if len(c.jobs[key.nodeID]) == 0 {
 		delete(c.jobs, key.nodeID)
+		if job.retired {
+			delete(c.slots, key.nodeID)
+		}
 	}
 	if job.err == nil {
 		delete(c.failures, key)
-	} else if c.ctx.Err() == nil {
+		delete(c.failures, backoff)
+	} else if !job.retired && c.ctx.Err() == nil {
+		// Only source inspection failures are specific to one directory.
+		// Worker, transfer and publication failures affect every source.
+		var sourceErr *datasetSourceError
+		if !errors.As(job.err, &sourceErr) {
+			backoff = key
+		}
 		count := 1
-		if previous := c.failures[key]; previous != nil {
+		if previous := c.failures[backoff]; previous != nil {
 			count = previous.count + 1
 		}
 		delay := min(30*time.Second<<min(count-1, 5), 10*time.Minute)
-		c.failures[key] = &prepareFailure{
+		c.failures[backoff] = &prepareFailure{
 			eventKey: eventKey, err: job.err, until: c.hub.cfg.Clock().Add(delay), count: count, blocked: make(map[string]bool),
 		}
 	}
 	c.mu.Unlock()
 
-	if !verifyOnly && c.ctx.Err() == nil {
+	if !job.retired && !verifyOnly && c.ctx.Err() == nil {
 		c.hub.kick(key.nodeID)
 	}
 	close(job.done)
@@ -232,20 +278,26 @@ func (c *prepareCoordinator) Preparing(nodeID string) map[scheduler.AssetKey]boo
 	return result
 }
 
-func (c *prepareCoordinator) reportBlocked(ctx context.Context, run domain.Run, key prepareKey) error {
+func (c *prepareCoordinator) reportBlocked(ctx context.Context, run domain.Run, keys ...prepareKey) error {
 	c.mu.Lock()
-	failure := c.failures[key]
-	blocked := failure != nil && c.hub.cfg.Clock().Before(failure.until) && !failure.blocked[run.ID]
+	var failure *prepareFailure
+	for _, key := range keys {
+		if f := c.failures[key]; f != nil && c.hub.cfg.Clock().Before(f.until) && !f.blocked[run.ID] {
+			failure = f
+			failure.blocked[run.ID] = true
+			break
+		}
+	}
 	c.mu.Unlock()
-	if !blocked {
+	if failure == nil {
 		return nil
 	}
 	if err := c.hub.assetEvent(ctx, "run_asset_blocked", run, failure.eventKey, failure.err, nil); err != nil {
+		c.mu.Lock()
+		delete(failure.blocked, run.ID)
+		c.mu.Unlock()
 		return err
 	}
-	c.mu.Lock()
-	failure.blocked[run.ID] = true
-	c.mu.Unlock()
 	return nil
 }
 
@@ -303,46 +355,89 @@ type envSource struct {
 	spec domain.EnvSpec
 }
 
+type envHashResult struct {
+	hash string
+	err  error
+}
+
+// GitStore reports ErrNotFound for both absent trees and absent paths.
+// Confirm the exact path on a full immutable tree ID before caching absence.
+func (h *Hub) missingEnvPath(ctx context.Context, tree, file string) bool {
+	if len(tree) != 40 && len(tree) != 64 {
+		return false
+	}
+	if _, err := hex.DecodeString(tree); err != nil {
+		return false
+	}
+	out, err := readGitCommand(ctx, h.git.BarePath(), "--literal-pathspecs", "ls-tree", "-z", tree, "--", file).Output()
+	return err == nil && len(out) == 0
+}
+
 func (h *Hub) readEnvFiles(ctx context.Context, src envSource) (domain.EnvFiles, error) {
+	h.envHashMu.Lock()
+	missing := h.envHashCache[src].err
+	h.envHashMu.Unlock()
+	if missing != nil {
+		return domain.EnvFiles{}, missing
+	}
 	files := domain.EnvFiles{Python: src.spec.Python}
-	for _, file := range []struct {
+	specs := []struct {
 		name string
 		dst  *string
-	}{{"pyproject.toml", &files.PyProject}, {"uv.lock", &files.UVLock}, {".python-version", &files.PythonVersion}} {
-		data, err := h.git.ReadTreeFile(ctx, src.tree, path.Join(src.spec.ProjectPath, file.name), 16<<20)
-		if file.name == ".python-version" && errors.Is(err, domain.ErrNotFound) {
+	}{{"pyproject.toml", &files.PyProject}, {"uv.lock", &files.UVLock}, {".python-version", &files.PythonVersion}}
+	paths := make([]string, len(specs))
+	for i, file := range specs {
+		paths[i] = path.Join(src.spec.ProjectPath, file.name)
+	}
+	results, err := h.git.ReadTreeFiles(ctx, src.tree, paths, 16<<20)
+	if err != nil {
+		return domain.EnvFiles{}, &prepareError{kind: "env_files", err: err}
+	}
+	for i, file := range specs {
+		res := results[i]
+		if file.name == ".python-version" && errors.Is(res.Err, domain.ErrNotFound) {
 			continue
 		}
-		if err != nil {
-			return domain.EnvFiles{}, &prepareError{kind: "env_files", err: err}
+		if res.Err != nil {
+			failure := &prepareError{kind: "env_files", err: res.Err}
+			if errors.Is(res.Err, domain.ErrNotFound) && h.missingEnvPath(ctx, src.tree, paths[i]) {
+				h.rememberEnv(src, envHashResult{hash: envFailureID(src), err: failure})
+			}
+			return domain.EnvFiles{}, failure
 		}
-		*file.dst = string(data)
+		*file.dst = string(res.Data)
 	}
 	return files, nil
 }
 
+func envFailureID(src envSource) string {
+	return fmt.Sprintf("env_files-%x", sha256.Sum256(fmt.Appendf(nil, "%q/%q/%q", src.tree, src.spec.ProjectPath, src.spec.Python)))
+}
+
+func (h *Hub) rememberEnv(src envSource, result envHashResult) {
+	h.envHashMu.Lock()
+	defer h.envHashMu.Unlock()
+	if len(h.envHashCache) >= 128 {
+		clear(h.envHashCache)
+	}
+	h.envHashCache[src] = result
+}
+
 func (h *Hub) envAssetKey(ctx context.Context, src envSource) (scheduler.AssetKey, error) {
 	h.envHashMu.Lock()
-	hash := h.envHashCache[src]
+	result, ok := h.envHashCache[src]
 	h.envHashMu.Unlock()
-	var err error
-	if hash == "" {
-		var files domain.EnvFiles
-		files, err = h.readEnvFiles(ctx, src)
+	if !ok {
+		files, err := h.readEnvFiles(ctx, src)
 		if err != nil {
-			// Keep a stable preparation key so missing files produce a job failure and backoff.
-			hash = fmt.Sprintf("env_files-%x", sha256.Sum256(fmt.Appendf(nil, "%q/%q/%q", src.tree, src.spec.ProjectPath, src.spec.Python)))
+			// Keep a stable preparation key for failures and backoff.
+			result = envHashResult{hash: envFailureID(src), err: err}
 		} else {
-			hash = files.Hash()
-			h.envHashMu.Lock()
-			if len(h.envHashCache) >= 128 {
-				clear(h.envHashCache)
-			}
-			h.envHashCache[src] = hash
-			h.envHashMu.Unlock()
+			result.hash = files.Hash()
+			h.rememberEnv(src, result)
 		}
 	}
-	return scheduler.AssetKey{Kind: scheduler.AssetKindEnv, ID: hash}, err
+	return scheduler.AssetKey{Kind: scheduler.AssetKindEnv, ID: result.hash}, result.err
 }
 
 // A local Worker reads the live directory. Verify the saved generation without
@@ -368,7 +463,7 @@ func (h *Hub) verifyLocalDatasets(ctx context.Context, node domain.Node, run dom
 	return true, nil
 }
 
-func (h *Hub) prepareAsset(ctx context.Context, node domain.Node, key scheduler.AssetKey, src assetSource) (assetResult, error) {
+func (h *Hub) prepareAsset(ctx context.Context, node domain.Node, key scheduler.AssetKey, src assetSource, release func()) (assetResult, error) {
 	if err := ctx.Err(); err != nil {
 		return assetResult{}, err
 	}
@@ -411,7 +506,7 @@ func (h *Hub) prepareAsset(ctx context.Context, node domain.Node, key scheduler.
 		if key.Kind == scheduler.AssetKindEnv {
 			return h.prepareEnv(ctx, node, worker, ar, key.ID, src.env)
 		}
-		return h.prepareDataset(ctx, node, worker, ar, key.ID, src)
+		return h.prepareDataset(ctx, node, worker, ar, key.ID, src, release)
 	default:
 		return assetResult{}, fmt.Errorf("unsupported asset kind %q", key.Kind)
 	}
@@ -509,16 +604,9 @@ func (h *Hub) readDataset(ctx context.Context, spec domain.DatasetSpec) (syncer.
 		return syncer.BindResult{}, syncer.Manifest{}, err
 	}
 	cachePath := filepath.Join(h.cfg.HubHome, "cache", "manifests", fmt.Sprintf("%x.json", sha256.Sum256([]byte(root))))
-	cache, err := syncer.OpenHashCache(cachePath, syncer.HashCacheKeyPath)
-	if err != nil {
-		return syncer.BindResult{}, syncer.Manifest{}, err
-	}
-	binding, manifest, err := syncer.BindDataset(ctx, spec, cache)
+	binding, manifest, err := syncer.BindDatasetWithCache(ctx, spec, cachePath)
 	if err == nil {
 		binding.Path = root
-		if spec.ManifestPath == "" {
-			err = cache.Save()
-		}
 	}
 	return binding, manifest, err
 }
@@ -579,7 +667,11 @@ func datasetManifestPath(spec domain.DatasetSpec, manifest syncer.Manifest) (str
 	return rel, nil
 }
 
-func (h *Hub) prepareDataset(ctx context.Context, node domain.Node, worker *workerConnection, ar assetRPC, id string, src assetSource) (assetResult, error) {
+type datasetSourceError struct{ error }
+
+func (e *datasetSourceError) Unwrap() error { return e.error }
+
+func (h *Hub) prepareDataset(ctx context.Context, node domain.Node, worker *workerConnection, ar assetRPC, id string, src assetSource, releaseTransfer func()) (assetResult, error) {
 	spec := src.dataset
 	name, wantedHash, _ := strings.Cut(id, "@")
 	if name != spec.Name || !domain.ValidAssetName(name) {
@@ -587,18 +679,18 @@ func (h *Hub) prepareDataset(ctx context.Context, node domain.Node, worker *work
 	}
 	binding, manifest, err := h.bindDataset(ctx, spec)
 	if err != nil {
-		return assetResult{}, err
+		return assetResult{}, &datasetSourceError{err}
 	}
 	if wantedHash != "" && binding.ManifestHash != wantedHash {
-		return assetResult{}, &prepareError{kind: "dataset_drift", err: fmt.Errorf("dataset %q expected %s, got %s", name, wantedHash, binding.ManifestHash)}
+		return assetResult{}, &datasetSourceError{&prepareError{kind: "dataset_drift", err: fmt.Errorf("dataset %q expected %s, got %s", name, wantedHash, binding.ManifestHash)}}
 	}
 	relManifest, err := datasetManifestPath(spec, manifest)
 	if err != nil {
-		return assetResult{}, err
+		return assetResult{}, &datasetSourceError{err}
 	}
 	warnings, err := h.scanDatasetMeta(ctx, spec, src.repoPath, binding, manifest)
 	if err != nil {
-		return assetResult{}, err
+		return assetResult{}, &datasetSourceError{err}
 	}
 	result := assetResult{Warnings: warnings}
 	hash := binding.ManifestHash
@@ -649,8 +741,10 @@ func (h *Hub) prepareDataset(ctx context.Context, node domain.Node, worker *work
 			return result, err
 		}
 		result.FilesTransferred, result.BytesTransferred = stats.FilesTransferred, stats.BytesTransferred
+		releaseTransfer()
 	case transport.AssetStateVerifying:
-		// The Worker already has the files. Resume polling below.
+		// Verification keeps the generation job, not the node's transfer slot.
+		releaseTransfer()
 	default:
 		return result, fmt.Errorf("prepare dataset %s: unexpected state %q", name, status.State)
 	}
@@ -682,13 +776,14 @@ func (h *Hub) prepareDataset(ctx context.Context, node domain.Node, worker *work
 	}
 }
 
-func (h *Hub) bindRunInputs(ctx context.Context, cfg domain.ExperimentConfig) (domain.RunInputs, error) {
-	return h.resolveRunInputs(ctx, cfg, false)
+// Callers hold the reservation through publication (or sync completion).
+func (h *Hub) resolveRunInputs(ctx context.Context, cfg domain.ExperimentConfig, dryRun bool) (domain.RunInputs, func(), error) {
+	return h.resolveInputs(ctx, cfg, dryRun, nil)
 }
 
-func (h *Hub) resolveRunInputs(ctx context.Context, cfg domain.ExperimentConfig, dryRun bool) (domain.RunInputs, error) {
+func (h *Hub) resolveInputs(ctx context.Context, cfg domain.ExperimentConfig, dryRun bool, localManifests map[string]syncer.Manifest) (domain.RunInputs, func(), error) {
 	if err := domain.ValidateDatasetNames(cfg.Datasets); err != nil {
-		return domain.RunInputs{}, err
+		return domain.RunInputs{}, nil, err
 	}
 	inputs := domain.RunInputs{
 		DataDirs:          make(map[string]string, len(cfg.Datasets)),
@@ -696,9 +791,12 @@ func (h *Hub) resolveRunInputs(ctx context.Context, cfg domain.ExperimentConfig,
 		BaseWeightsSHA256: make(map[string]string, len(cfg.BaseWeights)),
 	}
 	for _, dataset := range cfg.Datasets {
-		binding, _, err := h.bindDataset(ctx, dataset)
+		binding, manifest, err := h.bindDataset(ctx, dataset)
 		if err != nil {
-			return domain.RunInputs{}, err
+			return domain.RunInputs{}, nil, err
+		}
+		if localManifests != nil {
+			localManifests[binding.Name] = manifest
 		}
 		inputs.DataDirs[binding.Name] = binding.Path
 		inputs.DatasetManifests[binding.Name] = binding.ManifestHash
@@ -706,48 +804,88 @@ func (h *Hub) resolveRunInputs(ctx context.Context, cfg domain.ExperimentConfig,
 			inputs.Warnings = append(inputs.Warnings, binding.DriftWarning)
 		}
 	}
+	// Aliases keep their own digest assertions. Only share identical source
+	// paths during this binding. Later requests hash their inputs again.
+	byPath := make(map[string]string)
+	var hashes []string
 	for _, weight := range cfg.BaseWeights {
-		digest, err := h.resolveWeight(ctx, weight, dryRun)
-		if err != nil {
-			return domain.RunInputs{}, fmt.Errorf("base weight %q: %w", weight.Name, err)
+		digest := weight.SHA256
+		if weight.Path != "" {
+			hash, ok := byPath[weight.Path]
+			if !ok {
+				var err error
+				hash, _, err = syncer.HashFileContext(ctx, weight.Path)
+				if err != nil {
+					return domain.RunInputs{}, nil, fmt.Errorf("base weight %q: %w", weight.Name, err)
+				}
+				byPath[weight.Path] = hash
+			}
+			if digest != "" && digest != hash {
+				return domain.RunInputs{}, nil, fmt.Errorf("%w: base weight %q: expected SHA-256 %s, got %s", domain.ErrInvalidArgument, weight.Name, digest, hash)
+			}
+			digest = hash
 		}
+		hashes = append(hashes, digest)
 		inputs.BaseWeightsSHA256[weight.Name] = digest
 	}
-	return inputs, nil
+	release := func() {}
+	if !dryRun && len(hashes) > 0 {
+		h.reconcileMu.Lock()
+		release = h.store.ReserveBaseWeights(hashes...)
+		h.reconcileMu.Unlock()
+	}
+	cached := make(map[string]bool)
+	for i, weight := range cfg.BaseWeights {
+		if cached[hashes[i]] {
+			continue
+		}
+		// A preview with a source verifies no cache entry. A following
+		// digest-only alias must still verify the on-disk blob.
+		if !dryRun || weight.Path == "" {
+			cached[hashes[i]] = true
+		}
+		if err := h.cacheWeight(ctx, weight.Path, hashes[i], dryRun); err != nil {
+			release()
+			return domain.RunInputs{}, nil, fmt.Errorf("base weight %q: %w", weight.Name, err)
+		}
+	}
+	return inputs, release, nil
 }
 
-func (h *Hub) resolveWeight(ctx context.Context, weight domain.BaseWeightSpec, dryRun bool) (string, error) {
-	if weight.SHA256 == "" && !dryRun {
-		digest, _, _, err := h.blobs.PutFile(ctx, weight.Path)
-		return digest, err
-	}
-	if weight.Path == "" {
-		if _, ok := h.blobs.Path(weight.SHA256); ok {
-			return weight.SHA256, nil
+// A supplied source can repair corruption. A digest-only input must already
+// have a good copy. Preview never repairs, unlinks, or chmods cached files.
+func (h *Hub) cacheWeight(ctx context.Context, path, digest string, dryRun bool) error {
+	if dryRun {
+		if path != "" {
+			return nil
 		}
-		return "", fmt.Errorf("%w: blob %s", domain.ErrNotFound, weight.SHA256)
-	}
-	digest, _, err := syncer.HashFile(weight.Path)
-	if err != nil {
-		return "", err
-	}
-	if weight.SHA256 != "" && digest != weight.SHA256 {
-		return "", fmt.Errorf("%w: expected SHA-256 %s, got %s", domain.ErrInvalidArgument, weight.SHA256, digest)
-	}
-	if _, ok := h.blobs.Path(digest); !dryRun && !ok {
-		file, err := os.Open(weight.Path)
+		cached, ok := h.blobs.Path(digest)
+		if !ok {
+			return fmt.Errorf("%w: blob %s", domain.ErrNotFound, digest)
+		}
+		got, _, err := hashRegularFile(ctx, cached)
 		if err != nil {
-			return "", err
+			return err
 		}
-		defer file.Close()
-		if _, err := h.blobs.Put(ctx, digest, file); err != nil {
-			return "", err
+		if got != digest {
+			return fmt.Errorf("%w: corrupt blob %s", domain.ErrPrecondition, digest)
 		}
+		return nil
 	}
-	return digest, nil
+	if path == "" {
+		_, err := h.blobs.VerifiedPath(ctx, digest)
+		return err
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	_, err = h.blobs.Put(ctx, digest, file)
+	return err
 }
 
-func (h *Hub) uploadRunAssets(ctx context.Context, worker *workerConnection, node domain.Node, codeTreeHash string, baseWeights []transport.BlobRef) error {
+func (h *Hub) ensureRunTree(ctx context.Context, worker *workerConnection, node domain.Node, codeTreeHash string) error {
 	worker.uploadMu.Lock()
 	defer worker.uploadMu.Unlock()
 	if worker.uploaded == nil {
@@ -759,15 +897,6 @@ func (h *Hub) uploadRunAssets(ctx context.Context, worker *workerConnection, nod
 			return err
 		}
 		worker.uploaded[codeTreeHash] = true
-	}
-	for _, weight := range baseWeights {
-		if slices.Contains(cache.BlobHashes, weight.SHA256) || worker.uploaded[weight.SHA256] {
-			continue
-		}
-		if err := h.uploadBlob(ctx, node, weight.SHA256); err != nil {
-			return err
-		}
-		worker.uploaded[weight.SHA256] = true
 	}
 	return nil
 }
@@ -810,7 +939,7 @@ func (h *Hub) uploadBlobPath(ctx context.Context, node domain.Node, sha, path st
 }
 
 // runAssetSources uses the inputs recorded at submit, including the desired dataset generation.
-func (h *Hub) runAssetSources(ctx context.Context, run domain.Run, meta runMetadata, deps []domain.RunDep) (map[scheduler.AssetKey]assetSource, error) {
+func (h *Hub) runAssetSources(ctx context.Context, run domain.Run, meta runMetadata, deps []domain.RunDep, exps passExperiments) (map[scheduler.AssetKey]assetSource, error) {
 	sources := make(map[scheduler.AssetKey]assetSource)
 	if run.CodeTreeHash != "" {
 		sources[scheduler.AssetKey{Kind: scheduler.AssetKindTree, ID: run.CodeTreeHash}] = assetSource{}
@@ -824,7 +953,7 @@ func (h *Hub) runAssetSources(ctx context.Context, run domain.Run, meta runMetad
 		sources[key] = assetSource{env: src}
 	}
 	if len(run.DatasetManifests) > 0 {
-		exp, err := h.store.GetExperimentByID(ctx, run.ExperimentID)
+		exp, err := h.passExperiment(ctx, exps, run.ExperimentID)
 		if err != nil {
 			return nil, err
 		}
@@ -841,7 +970,8 @@ func (h *Hub) runAssetSources(ctx context.Context, run domain.Run, meta runMetad
 	}
 	for _, dep := range deps {
 		if dep.ArtifactSHA256 != "" {
-			sources[scheduler.AssetKey{Kind: scheduler.AssetKindArtifact, ID: dep.ArtifactSHA256}] = assetSource{artifact: dep}
+			in := meta.external[dep.Alias]
+			sources[scheduler.AssetKey{Kind: scheduler.AssetKindArtifact, ID: dep.ArtifactSHA256, ArtifactID: in.ArtifactID}] = assetSource{artifact: dep, fileName: in.FileName}
 		}
 	}
 	return sources, nil
@@ -853,7 +983,10 @@ func orderedAssetKeys(sources map[scheduler.AssetKey]assetSource) []scheduler.As
 		if a.Kind != b.Kind {
 			return strings.Compare(string(a.Kind), string(b.Kind))
 		}
-		return strings.Compare(a.ID, b.ID)
+		if a.ID != b.ID {
+			return strings.Compare(a.ID, b.ID)
+		}
+		return strings.Compare(a.ArtifactID, b.ArtifactID)
 	})
 	return keys
 }

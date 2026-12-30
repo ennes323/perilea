@@ -111,7 +111,9 @@ func CanonicalDigest(v any) (string, error) {
 }
 
 // The Worker substitutes {key} tokens from matrix vars; ${...} is an environment reference.
-var commandPlaceholder = regexp.MustCompile(`\$\{[^{}]*\}|\{[^{}]+\}`)
+var commandPlaceholder = regexp.MustCompile(`\$\{[^{}]*\}|\$PERILEA_[A-Za-z0-9_]+|\{[^{}]+\}`)
+
+var perileaArgumentName = regexp.MustCompile(`^PERILEA_[A-Za-z0-9_]+$`)
 
 // ExtractCommandPlaceholders returns the distinct {key} placeholder keys of argv in first-seen order.
 // It ignores ${...} environment references.
@@ -128,4 +130,20 @@ func ExtractCommandPlaceholders(argv []string) []string {
 		}
 	}
 	return keys
+}
+
+// ExpandCommandArgument substitutes matrix and Perilea environment tokens in one
+// pass. Shell references and unknown names survive verbatim.
+func ExpandCommandArgument(arg string, vars map[string]any, env map[string]string) string {
+	return commandPlaceholder.ReplaceAllStringFunc(arg, func(token string) string {
+		if name, ok := strings.CutPrefix(token, "$"); ok {
+			name = strings.Trim(name, "{}")
+			if value, found := env[name]; found && perileaArgumentName.MatchString(name) {
+				return value
+			}
+		} else if value, found := vars[token[1:len(token)-1]]; found {
+			return fmt.Sprint(value)
+		}
+		return token
+	})
 }

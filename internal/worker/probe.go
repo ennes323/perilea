@@ -122,10 +122,30 @@ func nvidiaQuery(ctx context.Context, query string) ([][]string, error) {
 
 func (w *Worker) Probe(ctx context.Context) (transport.WorkerProbe, error) {
 	probe := transport.WorkerProbe{NodeInstanceID: w.instanceID, ProbedAt: time.Now().UTC(), Version: w.version}
+	// A workload can first use a GPU only after its group is published.
+	// Sample the driver before listing runs so a concurrent launch is included.
+	var err error
+	var gpus []transport.GPUInfo
+	var probes sync.WaitGroup
+	probes.Go(func() { probe.Host = w.prober.ProbeHost(ctx) })
+	probes.Go(func() { gpus = w.prober.ProbeGPUs(ctx) })
+	probe.Cache, err = w.cacheSummary()
+	probe.Tools = w.cachedTools(ctx)
+	probes.Wait()
+	if err != nil {
+		return probe, err
+	}
 	ids, err := w.runIDs()
 	if err != nil {
 		return probe, err
 	}
+	present := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		present[id] = true
+	}
+	w.terminals.prune(present)
+	w.logTails.prune(present)
+	w.outputCache.prune(present)
 	activeGroups := make(map[int]bool)
 	// Share one bounded output-scan wait budget across all runs in a single Probe RPC
 	// so K concurrent large-output scans never multiply into K * 150ms probe latency.
@@ -138,6 +158,9 @@ func (w *Worker) Probe(ctx context.Context) (transport.WorkerProbe, error) {
 			scanWaitDeadline = capDL
 		}
 	}
+	// Run IDs are time-ordered ULIDs. Admit recent exits first on a cold
+	// Worker, without changing the order of reports on the wire.
+	slices.Reverse(ids)
 	for _, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return probe, err
@@ -155,19 +178,12 @@ func (w *Worker) Probe(ctx context.Context) (transport.WorkerProbe, error) {
 		}
 		probe.Runs = append(probe.Runs, report)
 	}
-	var gpus []transport.GPUInfo
-	var probes sync.WaitGroup
-	probes.Go(func() { probe.Host = w.prober.ProbeHost(ctx) })
-	probes.Go(func() { gpus = w.prober.ProbeGPUs(ctx) })
-	probe.Cache, err = w.cacheSummary()
-	probe.Tools = w.cachedTools(ctx)
-	probes.Wait()
-	if err != nil {
-		return probe, err
-	}
+	slices.Reverse(probe.Runs)
 	for _, gpu := range gpus {
 		external := make([]int, 0, len(gpu.ExternalComputePIDs))
 		for _, pid := range gpu.ExternalComputePIDs {
+			// The driver can report host PIDs outside the Worker's PID
+			// namespace. Only a known managed group clears occupancy.
 			pgid, err := syscall.Getpgid(pid)
 			if err != nil || !activeGroups[pgid] {
 				external = append(external, pid)
@@ -243,14 +259,24 @@ func (p processTable) detectShimLost(dir string, state RunStateFile, exit *RunEx
 	if live, err := p.liveWorkloadGroup(dir, state); err != nil || live {
 		return state, nil, nil
 	}
-	previousSeq := state.StateSeq
+	previous := state
 	state, exit, err = readRun(dir, state.RunID)
-	if err != nil || exit != nil || state.Status.IsTerminal() || state.StateSeq != previousSeq {
+	if err != nil || exit != nil || state.Status.IsTerminal() || state.StateSeq != previous.StateSeq ||
+		state.ShimPID != previous.ShimPID || state.PID != previous.PID || state.PGID != previous.PGID {
 		return state, exit, err
 	}
-	if state.Status == domain.RunStatusPreparing {
+	// A published helper may have execed even if the shim died before
+	// confirming running. Only a launch without an identity proves non-execution.
+	if state.Status == domain.RunStatusPreparing && state.PID == 0 {
 		failure := RunExitFile{RunID: state.RunID, ExitCode: -1, EndedAt: time.Now().UTC(), FailureReason: "shim did not publish workload state"}
-		if err := finishRun(dir, state, failure); err != nil {
+		if err := publishRunExit(dir, state, failure, 0); err != nil {
+			// The exit may have won publication even if the state write failed.
+			current, recorded, readErr := readRun(dir, state.RunID)
+			if recorded != nil || readErr != nil {
+				return current, recorded, readErr
+			}
+			state.Status, state.StateSeq = domain.RunStatusLost, 3
+			state.FailureReason = failure.FailureReason
 			return state, nil, err
 		}
 		return readRun(dir, state.RunID)
@@ -271,28 +297,129 @@ const (
 	probeOutputWaitMax    = 150 * time.Millisecond
 )
 
+// Limit derived history independently of live mutexes, scan jobs and
+// cancellation. Use disk summaries for histories larger than memory.
+const maxCachedRuns = 8192
+
+type runCache[T any] struct {
+	mu      sync.Mutex
+	entries map[string]T
+}
+
+func (c *runCache[T]) Load(id string) (T, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	item, ok := c.entries[id]
+	return item, ok
+}
+
+func (c *runCache[T]) Store(id string, item T) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[string]T)
+	}
+	if _, ok := c.entries[id]; !ok && len(c.entries) >= maxCachedRuns {
+		// Avoid FIFO churn when probes repeatedly walk more than the limit.
+		// These entries hold only reconstructible data, never live coordination.
+		for old := range c.entries {
+			delete(c.entries, old)
+			break
+		}
+	}
+	c.entries[id] = item
+}
+
+func (c *runCache[T]) Delete(id string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.entries, id)
+}
+
+func (c *runCache[T]) prune(present map[string]bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for id := range c.entries {
+		if !present[id] {
+			delete(c.entries, id)
+		}
+	}
+}
+
 type cachedLogTail struct {
-	size, mtimeNS int64
-	line          string
+	info os.FileInfo
+	line string
+}
+
+type outputSummary struct {
+	dir, file os.FileInfo
+	outputs   cachedRunOutputs
+}
+
+type terminalVersion struct {
+	dir, state, exit os.FileInfo
+}
+
+func controlVersion(root *os.Root, dir os.FileInfo) terminalVersion {
+	exit, err := root.Lstat(exitFile)
+	if err != nil || !exit.Mode().IsRegular() {
+		return terminalVersion{}
+	}
+	state, err := root.Lstat(stateFile)
+	if err != nil || !state.Mode().IsRegular() {
+		return terminalVersion{}
+	}
+	return terminalVersion{dir, state, exit}
+}
+
+func sameFileVersion(a, b os.FileInfo) bool {
+	return os.SameFile(a, b) && a.Size() == b.Size() && a.Mode() == b.Mode() && a.ModTime().Equal(b.ModTime())
+}
+
+func (v terminalVersion) matches(other terminalVersion) bool {
+	return v.dir != nil && other.dir != nil && os.SameFile(v.dir, other.dir) && sameFileVersion(v.state, other.state) && sameFileVersion(v.exit, other.exit)
+}
+
+type terminalSummary struct {
+	version terminalVersion
+	state   RunStateFile
+	exit    RunExitFile
+}
+
+// Cache only settled control records. Always rejoin the output cache and
+// probe the live log, including idle time, even on a hit.
+func (w *Worker) probeRecords(root *os.Root, id string, dir os.FileInfo) (RunStateFile, *RunExitFile, terminalVersion, error) {
+	version := controlVersion(root, dir)
+	if cached, ok := w.terminals.Load(id); ok {
+		if version.matches(cached.version) {
+			return cached.state, &cached.exit, terminalVersion{}, nil
+		}
+		w.terminals.Delete(id)
+	}
+	state, exit, err := readRunRecords(root, id)
+	if err == nil && !state.Status.IsTerminal() {
+		state, exit, err = resolveLiveRun(root, state, exit)
+		version = terminalVersion{}
+	}
+	return state, exit, version, err
 }
 
 // probeLog fills the log fields of the report. It reads the log only when its size or modification
-// time changed since the last read.
+// time or file identity changed since the last read.
 func (w *Worker) probeLog(ctx context.Context, root *os.Root, id string, now time.Time, report *transport.WorkerRunReport) error {
 	info, err := root.Stat(logFile)
 	if err != nil || !info.Mode().IsRegular() {
 		return nil
 	}
-	cached, ok := w.logTails.Load(id)
-	tail, _ := cached.(cachedLogTail)
-	if !ok || tail.size != info.Size() || tail.mtimeNS != info.ModTime().UnixNano() {
+	tail, ok := w.logTails.Load(id)
+	if !ok || !sameFileVersion(tail.info, info) {
 		var log *os.File
 		log, info, err = openFileIn(root, logFile)
 		if err != nil {
 			return nil
 		}
 		defer log.Close()
-		tail = cachedLogTail{size: info.Size(), mtimeNS: info.ModTime().UnixNano()}
+		tail = cachedLogTail{info: info}
 		lines, _, err := tailLogBounded(ctx, log, info.Size(), 1, probeLogTailScanBytes, func(line []byte) bool {
 			return len(bytes.TrimSpace(line)) != 0
 		})
@@ -314,25 +441,42 @@ func (w *Worker) probeLog(ctx context.Context, root *os.Root, id string, now tim
 	return nil
 }
 
-func (w *Worker) scanRunOutputsAsync(ctx context.Context, runID, dir string, waitDeadline time.Time) (cachedRunOutputs, bool) {
+func (w *Worker) scanRunOutputsAsync(ctx context.Context, runID string, root *os.Root, dir os.FileInfo, waitDeadline time.Time) (cachedRunOutputs, bool) {
 	if cached, ok := w.outputCache.Load(runID); ok {
-		return cached.(cachedRunOutputs), true
+		file, _ := root.Lstat(outputsFile)
+		if os.SameFile(dir, cached.dir) && ((file == nil && cached.file == nil) || (file != nil && cached.file != nil && sameFileVersion(file, cached.file))) {
+			return cached.outputs, true
+		}
+		w.outputCache.Delete(runID)
 	}
-	job := w.startOutputScan(runID, dir)
+	// Beyond the memory limit, recover an already completed summary from
+	// disk. Do not enqueue it every probe after the shared wait budget expires.
+	w.outputCache.mu.Lock()
+	full := len(w.outputCache.entries) >= maxCachedRuns
+	w.outputCache.mu.Unlock()
+	if full {
+		var out cachedRunOutputs
+		if readJSONIn(root, outputsFile, &out) == nil && out.validFor(runID) {
+			return out, true
+		}
+	}
+	job := w.startOutputScan(runID, root.Name())
 	if job == nil {
-		// A scan finished since the lookup above, or the Worker is shutting down.
 		cached, ok := w.outputCache.Load(runID)
-		if !ok {
+		if !ok || !os.SameFile(dir, cached.dir) {
 			return cachedRunOutputs{}, false
 		}
-		return cached.(cachedRunOutputs), true
+		return cached.outputs, true
+	}
+	if job.pruning {
+		return job.result, job.ok
 	}
 
 	waitBudget := time.Until(waitDeadline)
 	if waitBudget <= 0 {
 		select {
 		case <-job.done:
-			return job.result, job.ok
+			return job.result, job.ok && os.SameFile(dir, job.identity)
 		default:
 			return cachedRunOutputs{}, false
 		}
@@ -341,7 +485,7 @@ func (w *Worker) scanRunOutputsAsync(ctx context.Context, runID, dir string, wai
 	defer timer.Stop()
 	select {
 	case <-job.done:
-		return job.result, job.ok
+		return job.result, job.ok && os.SameFile(dir, job.identity)
 	case <-timer.C:
 		return cachedRunOutputs{}, false
 	case <-ctx.Done():
@@ -385,10 +529,26 @@ func (w *Worker) consumeOutputScans() {
 		job, scan := w.scans[id], w.scanOutputs
 		w.scansMu.Unlock()
 
-		result, ok := scan(w.lifeCtx, job.dir)
+		dir, statErr := os.Stat(job.dir)
+		var result cachedRunOutputs
+		path := filepath.Join(job.dir, outputsFile)
+		ok := readJSON(path, &result) == nil && result.validFor(id)
+		if !ok {
+			result, ok = scan(w.lifeCtx, job.dir)
+			if current, err := os.Stat(job.dir); statErr != nil || err != nil || !os.SameFile(dir, current) {
+				ok = false
+			}
+			if ok && w.lifeCtx.Err() == nil {
+				result.RunID, result.Version = id, 1
+				// A derived cache write must never suppress a terminal report.
+				_ = writeJSONAtomic(path, result)
+			}
+		}
+		file, _ := os.Lstat(path)
 		w.scansMu.Lock()
-		if ok && w.lifeCtx.Err() == nil {
-			w.outputCache.Store(id, result)
+		if ok && statErr == nil && w.lifeCtx.Err() == nil {
+			w.outputCache.Store(id, outputSummary{dir, file, result})
+			job.identity = dir
 			job.result, job.ok = result, true
 		}
 		delete(w.scans, id)
@@ -397,18 +557,48 @@ func (w *Worker) consumeOutputScans() {
 	}
 }
 
-// ScanRunOutputs joins per-entry failures. An unsafe path in one entry must
-// not mask a retryable read or hash failure in a sibling.
+const outputsFile = "outputs.json"
+
+func (out cachedRunOutputs) validFor(id string) bool {
+	if out.Version != 1 || out.RunID != id {
+		return false
+	}
+	for _, path := range out.ResultFiles {
+		if validateOutputRelPath(path) != nil {
+			return false
+		}
+	}
+	for _, artifact := range out.Artifacts {
+		if validateOutputRelPath(artifact.RelPath) != nil || artifact.Name == "" || artifact.SizeBytes < 0 || !assetHash.MatchString(artifact.SHA256) {
+			return false
+		}
+	}
+	return true
+}
+
+// ScanRunOutputs joins per-entry failures. Even one transient failure
+// requires retry. Unsafe paths remain omitted without exposing them.
 func scanComplete(err error) bool {
 	if joined, ok := err.(interface{ Unwrap() []error }); ok {
 		for _, entry := range joined.Unwrap() {
-			if !errors.Is(entry, domain.ErrInvalidArgument) {
+			if !permanentScanError(entry) {
 				return false
 			}
 		}
 		return true
 	}
-	return err == nil || errors.Is(err, domain.ErrInvalidArgument)
+	return err == nil || permanentScanError(err)
+}
+
+func permanentScanError(err error) bool {
+	return errors.Is(err, domain.ErrInvalidArgument) || errors.Is(err, os.ErrPermission)
+}
+
+func scanFailure(err error) (cachedRunOutputs, bool) {
+	if !permanentScanError(err) {
+		return cachedRunOutputs{}, false
+	}
+	return cachedRunOutputs{Warning: "incomplete outputs: " + err.Error()}, true
 }
 
 func scanRunOutputsSync(ctx context.Context, dir string) (cachedRunOutputs, bool) {
@@ -418,21 +608,30 @@ func scanRunOutputsSync(ctx context.Context, dir string) (cachedRunOutputs, bool
 	// Require out/ to be a real directory (not a symlink) inside the run directory.
 	root, err := os.OpenRoot(dir)
 	if err != nil {
-		return cachedRunOutputs{}, false
+		return scanFailure(err)
 	}
 	defer root.Close()
 	outInfo, lstatErr := root.Lstat("out")
 	if lstatErr != nil {
 		// The workload may remove out/ before exiting. Only absence
 		// establishes that there is nothing to collect.
-		return cachedRunOutputs{}, errors.Is(lstatErr, os.ErrNotExist)
+		if errors.Is(lstatErr, os.ErrNotExist) {
+			return cachedRunOutputs{}, true
+		}
+		return scanFailure(lstatErr)
 	}
 	if !outInfo.IsDir() {
 		return cachedRunOutputs{}, true
 	}
 	var disk RunDiskSpec
 	if err := readJSONIn(root, specFile, &disk); err != nil {
-		return cachedRunOutputs{}, false
+		if errors.Is(err, os.ErrNotExist) {
+			return cachedRunOutputs{Warning: "incomplete outputs: missing spec.json"}, true
+		}
+		return scanFailure(err)
+	}
+	if disk.Spec.RunID != filepath.Base(dir) {
+		return cachedRunOutputs{Warning: "incomplete outputs: invalid run ID in spec.json"}, true
 	}
 	resultPaths := disk.Spec.ResultFiles
 	if len(resultPaths) == 0 {
@@ -448,11 +647,14 @@ func scanRunOutputsSync(ctx context.Context, dir string) (cachedRunOutputs, bool
 		return cachedRunOutputs{}, false
 	}
 	var out cachedRunOutputs
+	if errors.Is(err, os.ErrPermission) {
+		out.Warning = "incomplete outputs: permission denied reading a declared output"
+	}
 	for _, result := range results {
-		out.resultFiles = append(out.resultFiles, result.RelPath)
+		out.ResultFiles = append(out.ResultFiles, result.RelPath)
 	}
 	for _, item := range found {
-		out.artifacts = append(out.artifacts, transport.DiscoveredArtifact{
+		out.Artifacts = append(out.Artifacts, transport.DiscoveredArtifact{
 			Name: item.Name, RelPath: item.RelPath, SHA256: item.SHA256, SizeBytes: item.SizeBytes,
 		})
 	}
@@ -466,34 +668,50 @@ func (w *Worker) probeRun(ctx context.Context, id string, now, scanWaitDeadline 
 		return transport.WorkerRunReport{}, err
 	}
 	defer root.Close()
-	state, exit, err := readRunIn(root, id)
+	identity, err := root.Stat(".")
+	if err != nil {
+		return transport.WorkerRunReport{}, err
+	}
+	state, exit, version, err := w.probeRecords(root, id, identity)
 	if err != nil {
 		return transport.WorkerRunReport{}, err
 	}
 	if state.Status == domain.RunStatusPreparing {
 		// Dispatch holds this mutex across publication and launch. Never wait
 		// for its startup timeout on the Probe path.
-		lock, _ := w.runLocks.LoadOrStore(id, &sync.Mutex{})
-		if mu := lock.(*sync.Mutex); mu.TryLock() {
+		runLock := w.retainRunMutex(id)
+		defer w.releaseRunMutex(id)
+		if runLock.TryLock() {
 			state, exit, err = hostProcesses.detectShimLost(dir, state, exit)
-			mu.Unlock()
+			runLock.Unlock()
 		}
 	} else {
 		state, exit, err = hostProcesses.detectShimLost(dir, state, exit)
 	}
-	if err != nil {
+	// Only a proven loss with a failed persistence step is safe to report
+	// from memory. A later probe retries recovery against the disk records.
+	if err != nil && state.Status != domain.RunStatusLost {
 		return transport.WorkerRunReport{}, err
 	}
 	report := transport.WorkerRunReport{
 		RunID: state.RunID, Status: state.Status, StateSeq: state.StateSeq,
-		PID: state.PID, PGID: state.PGID, StartTime: state.StartTime, FailureReason: state.FailureReason,
+		PID: state.PID, PGID: state.PGID, FailureReason: state.FailureReason,
+	}
+	if state.StartTime != nil {
+		start := *state.StartTime
+		report.StartTime = &start
 	}
 	if state.Status == domain.RunStatusLost {
-		info, err := root.Stat(stateFile)
+		endedAt := now
 		if err != nil {
-			return report, err
+			report.FailureReason += ": recovery could not persist state: " + err.Error()
+		} else {
+			info, err := root.Stat(stateFile)
+			if err != nil {
+				return report, err
+			}
+			endedAt = info.ModTime().UTC()
 		}
-		endedAt := info.ModTime().UTC()
 		report.EndedAt = &endedAt
 		report.PID, report.PGID = 0, 0
 	} else if !state.Status.IsTerminal() {
@@ -511,7 +729,7 @@ func (w *Worker) probeRun(ctx context.Context, id string, now, scanWaitDeadline 
 	if exit == nil {
 		return report, nil
 	}
-	outputs, ready := w.scanRunOutputsAsync(ctx, state.RunID, dir, scanWaitDeadline)
+	outputs, ready := w.scanRunOutputsAsync(ctx, state.RunID, root, identity, scanWaitDeadline)
 	if !ready {
 		// Hashing large outputs continues in the background on Worker.lifeCtx so /v1/probe never times out.
 		report.Status = domain.RunStatusRunning
@@ -520,9 +738,13 @@ func (w *Worker) probeRun(ctx context.Context, id string, now, scanWaitDeadline 
 		}
 		return report, nil
 	}
+	if version.dir != nil && state.RunID == id && version.matches(controlVersion(root, identity)) {
+		w.terminals.Store(id, terminalSummary{version, state, *exit})
+	}
 	report.ExitCode, report.EndedAt = &exit.ExitCode, &exit.EndedAt
 	report.TermSignal, report.FailureReason = exit.TermSignal, exit.FailureReason
-	report.ResultFiles = slices.Clone(outputs.resultFiles)
-	report.Artifacts = slices.Clone(outputs.artifacts)
+	report.OutputWarning = outputs.Warning
+	report.ResultFiles = slices.Clone(outputs.ResultFiles)
+	report.Artifacts = slices.Clone(outputs.Artifacts)
 	return report, nil
 }

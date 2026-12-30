@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -20,6 +21,9 @@ func (h *Hub) GetStatus(ctx context.Context, req transport.StatusRequest) (domai
 	h.reconcileMu.RUnlock()
 	if err == nil && summary.PlanDetail != nil {
 		summary.DesignVerification, err = h.research().verifyPlanSnapshot(ctx, *summary.PlanDetail, summary.PlanSlots, runs)
+		if err == nil {
+			err = inspectPlan(summary.PlanDetail, runs, summary.DesignVerification)
+		}
 	}
 	if err != nil {
 		return summary, err
@@ -38,6 +42,23 @@ func (h *Hub) GetStatus(ctx context.Context, req transport.StatusRequest) (domai
 		summary.CurrentNames, err = h.experimentCurrentNames(ctx, experimentID, summary)
 	}
 	return summary, err
+}
+
+func (h *Hub) experimentCurrentNames(ctx context.Context, id string, summary domain.StatusSummary) (*domain.CurrentNames, error) {
+	if summary.PlanDetail != nil {
+		spec, err := decodeSavedPlanSpec(*summary.PlanDetail)
+		if err != nil {
+			return nil, err
+		}
+		return h.planCurrentNames(ctx, id, spec, summary.DesignVerification)
+	}
+	// Run metadata contains IDs only. Experiment summaries display their names.
+	for _, exp := range summary.Experiments {
+		if exp.ExperimentID == id && exp.CurrentName != "" {
+			return &domain.CurrentNames{Experiment: exp.CurrentName}, nil
+		}
+	}
+	return nil, nil
 }
 
 // statusSnapshotRLocked requires h.reconcileMu.RLock (or Lock).
@@ -76,14 +97,13 @@ func (h *Hub) statusSnapshotRLocked(ctx context.Context, req transport.StatusReq
 			}
 		}
 	}
+	finished := false
 	switch {
 	case req.RunID != "":
 		summary.Scope = "run"
 		run := *summary.Run
 		addRunDiagnostics(&summary, run)
-		if summary.Level == domain.HealthSummaryOK && run.Status.IsTerminal() {
-			summary.Level = domain.HealthSummaryFinished
-		}
+		finished = run.Status.IsTerminal()
 	case req.PlanID != "":
 		summary.Scope = "plan"
 		detail, err := h.getPlanRLocked(ctx, req.PlanID)
@@ -93,16 +113,15 @@ func (h *Hub) statusSnapshotRLocked(ctx context.Context, req transport.StatusReq
 		summary.PlanDetail, summary.PlanSlots = &detail.Plan, detail.Slots
 		*planRuns = detail.Runs
 		addPlanStatus(&summary, detail)
-		if summary.Level == domain.HealthSummaryOK && planTerminal(detail.Plan.Status) {
-			summary.Level = domain.HealthSummaryFinished
-		}
+		finished = planTerminal(detail.Plan.Status)
 	case req.ExperimentName != "":
 		summary.Scope = "experiment"
 		exp, err := h.store.GetExperimentByName(ctx, req.ExperimentName)
 		if err != nil {
 			return summary, err
 		}
-		if err := h.addExperimentStatus(ctx, &summary, exp); err != nil {
+		finished, err = h.addExperimentStatus(ctx, &summary, exp)
+		if err != nil {
 			return summary, err
 		}
 	default:
@@ -146,7 +165,14 @@ func (h *Hub) statusSnapshotRLocked(ctx context.Context, req transport.StatusReq
 		summary.Level = domain.HealthSummaryWarn
 		summary.Diagnostics = append(summary.Diagnostics, warnings...)
 	}
-	summary.Nodes, err = h.statusNodes(ctx)
+	var filterRuns []domain.Run
+	if planRuns != nil {
+		filterRuns = *planRuns
+	}
+	if err := h.addDispatchDiagnostics(ctx, &summary, filterRuns); err != nil {
+		return summary, err
+	}
+	summary.Nodes, err = h.statusNodes(ctx, &summary)
 	if err != nil {
 		return summary, err
 	}
@@ -158,10 +184,60 @@ func (h *Hub) statusSnapshotRLocked(ctx context.Context, req transport.StatusReq
 			}
 		}
 	}
+	if summary.Level == domain.HealthSummaryOK && finished {
+		summary.Level = domain.HealthSummaryFinished
+	}
 	return summary, nil
 }
 
-func (h *Hub) statusNodes(ctx context.Context) ([]domain.NodeStatusSummary, error) {
+// Diagnostics are transient. Filter the live records, including shared plan
+// runs, so a completed run never leaves a stale warning in another scope.
+func (h *Hub) addDispatchDiagnostics(ctx context.Context, summary *domain.StatusSummary, planRuns []domain.Run) error {
+	h.diagnosticMu.Lock()
+	current := maps.Clone(h.diagnostics)
+	h.diagnosticMu.Unlock()
+	if len(current) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(current))
+	for key := range current {
+		ids = append(ids, key.runID)
+	}
+	runs, err := h.store.GetRunsByIDs(ctx, ids)
+	if err != nil {
+		return err
+	}
+	var extra []string
+	for key, diagnostic := range current {
+		run, ok := runs[key.runID]
+		if !ok || run.Status.IsTerminal() {
+			continue
+		}
+		switch summary.Scope {
+		case "run":
+			if run.ID != summary.Run.ID {
+				continue
+			}
+		case "plan":
+			if !slices.ContainsFunc(planRuns, func(r domain.Run) bool { return r.ID == run.ID }) {
+				continue
+			}
+		default:
+			if !slices.ContainsFunc(summary.Experiments, func(e domain.ExperimentStatusSummary) bool { return e.ExperimentID == run.ExperimentID }) {
+				continue
+			}
+		}
+		extra = append(extra, fmt.Sprintf("run %s %s: %s", run.ID, key.kind, diagnostic.reason))
+	}
+	if len(extra) > 0 {
+		summary.Level = domain.HealthSummaryWarn
+		slices.Sort(extra)
+		summary.Diagnostics = append(summary.Diagnostics, extra...)
+	}
+	return nil
+}
+
+func (h *Hub) statusNodes(ctx context.Context, status *domain.StatusSummary) ([]domain.NodeStatusSummary, error) {
 	nodes, err := h.ListNodes(ctx)
 	if err != nil {
 		return nil, err
@@ -174,6 +250,21 @@ func (h *Hub) statusNodes(ctx context.Context) ([]domain.NodeStatusSummary, erro
 	if err != nil {
 		return nil, err
 	}
+	lost, err := h.store.ListLostReservations(ctx)
+	if err != nil {
+		return nil, err
+	}
+	held := make(map[string][]domain.Run)
+	for _, run := range lost {
+		held[run.NodeID] = append(held[run.NodeID], run)
+		if status.Scope == "global" ||
+			status.Run != nil && status.Run.ID == run.ID ||
+			status.PlanDetail != nil && status.PlanDetail.ID == run.CreatedByPlanID ||
+			status.Scope == "experiment" && status.Experiments[0].ExperimentID == run.ExperimentID {
+			status.Diagnostics = append(status.Diagnostics, fmt.Sprintf("lost run %s still reserves node %s GPUs %v pending exit or explicit force_release", run.ID, run.NodeID, run.GPUIDs))
+			status.Level = domain.HealthSummaryWarn
+		}
+	}
 	results := make([]domain.NodeStatusSummary, 0, len(nodes))
 	for _, node := range nodes {
 		var gpus []transport.GPUInfo
@@ -185,7 +276,7 @@ func (h *Hub) statusNodes(ctx context.Context) ([]domain.NodeStatusSummary, erro
 			NodeID: node.ID, Name: node.Name, Mode: node.Mode, Status: node.Status,
 			LastHeartbeat: node.LastHeartbeatAt, TotalGPUs: len(gpus), ActiveRuns: len(active),
 		}
-		allocated := gpuAllocations(gpus, active)
+		allocated := gpuAllocations(gpus, append(active, held[node.ID]...))
 		for _, gpu := range gpus {
 			summary.TotalGPUMemMiB += gpu.VRAMTotalMiB
 			if gpu.UUID != "" && gpu.UUID != strconv.Itoa(gpu.Index) {
@@ -211,14 +302,14 @@ func (h *Hub) statusNodes(ctx context.Context) ([]domain.NodeStatusSummary, erro
 	return results, nil
 }
 
-func (h *Hub) addExperimentStatus(ctx context.Context, summary *domain.StatusSummary, exp domain.Experiment) error {
+func (h *Hub) addExperimentStatus(ctx context.Context, summary *domain.StatusSummary, exp domain.Experiment) (bool, error) {
 	variants, err := h.store.ListVariants(ctx, exp.ID, false)
 	if err != nil {
-		return err
+		return false, err
 	}
 	plans, err := h.store.ListPlans(ctx, exp.ID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	ids := make([]string, len(plans))
 	for i, plan := range plans {
@@ -226,7 +317,7 @@ func (h *Hub) addExperimentStatus(ctx context.Context, summary *domain.StatusSum
 	}
 	byPlan, err := h.store.ListPlanSlotsByPlanIDs(ctx, ids)
 	if err != nil {
-		return err
+		return false, err
 	}
 	var runs []domain.Run
 	byID := make(map[string]int)
@@ -235,7 +326,7 @@ func (h *Hub) addExperimentStatus(ctx context.Context, summary *domain.StatusSum
 		runs = append(runs, run)
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 	result := domain.ExperimentStatusSummary{
 		ExperimentID: exp.ID, Name: exp.Name, CurrentName: exp.CurrentName, Note: exp.Note,
@@ -258,11 +349,8 @@ func (h *Hub) addExperimentStatus(ctx context.Context, summary *domain.StatusSum
 		addExperimentRun(summary, &result, run)
 	}
 	summary.Experiments = append(summary.Experiments, result)
-	if summary.Level == domain.HealthSummaryOK && result.ActivePlans == 0 &&
-		result.QueuedRuns == 0 && result.RunningRuns == 0 && (len(runs) > 0 || len(plans) > 0) {
-		summary.Level = domain.HealthSummaryFinished
-	}
-	return nil
+	return result.ActivePlans == 0 && result.QueuedRuns == 0 && result.RunningRuns == 0 &&
+		(len(runs) > 0 || len(plans) > 0), nil
 }
 
 func addExperimentRun(summary *domain.StatusSummary, result *domain.ExperimentStatusSummary, run domain.Run) {
@@ -275,6 +363,10 @@ func addExperimentRun(summary *domain.StatusSummary, result *domain.ExperimentSt
 		result.SucceededRuns++
 	case domain.RunStatusFailed, domain.RunStatusLost, domain.RunStatusBlocked:
 		result.FailedRuns++
+	}
+	// Counts still include scratch history. Only live scratch issues affect global health.
+	if summary.Scope == "global" && run.Scope == domain.RunScopeScratch && run.Status.IsTerminal() {
+		return
 	}
 	if addRunDiagnostics(summary, run) {
 		result.WarningRunIDs = append(result.WarningRunIDs, run.ID)
